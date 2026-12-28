@@ -41,23 +41,139 @@ pub fn extract_icon_png_b64(path: &str) -> Option<String> {
     encode_png_b64(w, h, buf)
 }
 
+/// 内容边长占画布最大边长的下限：低于它说明图标四周有大量透明/半透明空白，
+/// 直接画进磁贴或文件夹缩略图时只剩中间一小点（例如 jadx-gui 的 256 图标里只有约 60px 徽标）。
+pub const PADDED_CONTENT_RATIO: f32 = 0.75;
+
+/// 有效内容外接框（alpha >= 128 的像素），返回 (x0, y0, x1, y1)（含端点）
+fn opaque_bbox(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    let (wu, hu) = (w as usize, h as usize);
+    if wu == 0 || hu == 0 || rgba.len() < wu * hu * 4 {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (wu, hu, 0usize, 0usize);
+    let mut any = false;
+    for y in 0..hu {
+        let row = y * wu * 4;
+        for x in 0..wu {
+            if rgba[row + x * 4 + 3] >= 128 {
+                any = true;
+                if x < x0 {
+                    x0 = x;
+                }
+                if x > x1 {
+                    x1 = x;
+                }
+                if y < y0 {
+                    y0 = y;
+                }
+                if y > y1 {
+                    y1 = y;
+                }
+            }
+        }
+    }
+    if !any {
+        None
+    } else {
+        Some((x0 as u32, y0 as u32, x1 as u32, y1 as u32))
+    }
+}
+
+/// 图标有效内容（alpha >= 128 的像素外接框）最大边长 / 画布最大边长
+pub fn icon_content_ratio(w: u32, h: u32, rgba: &[u8]) -> f32 {
+    match opaque_bbox(w, h, rgba) {
+        Some((x0, y0, x1, y1)) => {
+            let side = (x1 - x0 + 1).max(y1 - y0 + 1) as f32;
+            side / w.max(h).max(1) as f32
+        }
+        None => 0.0,
+    }
+}
+
+/// 预乘 alpha 后缩放，再反预乘，避免透明边缘在 Lanczos 放大时发黑
+fn resize_rgba_clean(img: &image::RgbaImage, nw: u32, nh: u32) -> image::RgbaImage {
+    let mut pm = img.clone();
+    for p in pm.pixels_mut() {
+        let a = p[3] as u32;
+        p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+        p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+        p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+    }
+    let mut out = image::imageops::resize(&pm, nw, nh, image::imageops::FilterType::Lanczos3);
+    for p in out.pixels_mut() {
+        let a = p[3] as u32;
+        if a > 0 {
+            p[0] = (((p[0] as u32 * 255 + a / 2) / a).min(255)) as u8;
+            p[1] = (((p[1] as u32 * 255 + a / 2) / a).min(255)) as u8;
+            p[2] = (((p[2] as u32 * 255 + a / 2) / a).min(255)) as u8;
+        }
+    }
+    out
+}
+
+/// 去掉图标四周的大片空白：内容明显偏小（外接框边长 < 画布 75%）时，
+/// 按内容外接框居中裁成正方形（留 4% 边距）并放大到 256×256，让图标填满磁贴 / 缩略图。
+/// 其余图标原样返回，不额外重采样。
+fn normalize_icon_canvas(w: u32, h: u32, rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    const TARGET: u32 = 256;
+    if w == 0 || h == 0 {
+        return (w, h, rgba);
+    }
+    let Some((x0, y0, x1, y1)) = opaque_bbox(w, h, &rgba) else {
+        return (w, h, rgba);
+    };
+    let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+    let side = bw.max(bh);
+    let ratio = side as f32 / w.max(h) as f32;
+    if ratio >= PADDED_CONTENT_RATIO || side < 8 {
+        return (w, h, rgba);
+    }
+    // 2 倍内容中心（整数运算避免半像素偏差）
+    let cx2 = (x0 + x1 + 1) as i32;
+    let cy2 = (y0 + y1 + 1) as i32;
+    let crop = ((side as f32) * 1.08).ceil() as i32;
+    let crop = crop.clamp(side as i32, w.max(h).min(512) as i32);
+    let left = (cx2 - crop) / 2;
+    let top = (cy2 - crop) / 2;
+    let mut sq = vec![0u8; (crop * crop * 4) as usize];
+    for yy in 0..crop {
+        let sy = top + yy;
+        if sy < 0 || sy >= h as i32 {
+            continue;
+        }
+        for xx in 0..crop {
+            let sx = left + xx;
+            if sx < 0 || sx >= w as i32 {
+                continue;
+            }
+            let si = ((sy as u32 * w + sx as u32) * 4) as usize;
+            let di = ((yy as u32 * crop as u32 + xx as u32) * 4) as usize;
+            sq[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    let Some(crop_img) = image::RgbaImage::from_raw(crop as u32, crop as u32, sq) else {
+        return (w, h, rgba);
+    };
+    let out = resize_rgba_clean(&crop_img, TARGET, TARGET);
+    (TARGET, TARGET, out.into_raw())
+}
+
 /// 提取图标像素（RGBA）。
 /// 优先通过 Shell 的 IShellItemImageFactory 取高清图标（最高 256px，对 .exe / .lnk / .url / 任意文件及 UWP 都有效）；
 /// 取不到或分辨率过低时回退到 SHGetFileInfo 的 HICON（约 32~48px，放大后容易发虚）。
+/// 提取后会裁掉四周大片空白并放大内容（见 normalize_icon_canvas）。
 fn extract_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
-    if let Some(aumid) = uwp_aumid(path) {
+    let raw = if let Some(aumid) = uwp_aumid(path) {
         let names = [format!("shell:AppsFolder\\{aumid}"), aumid];
-        if let Some(rgba) = shell_image_rgba(&names) {
-            return Some(rgba);
-        }
-        return shell_icon_rgba(path);
-    }
-    if let Some(rgba) = shell_image_rgba(&[path.to_string()]) {
-        if rgba.0.max(rgba.1) >= 64 {
-            return Some(rgba);
-        }
-    }
-    shell_icon_rgba(path)
+        shell_image_rgba(&names).or_else(|| shell_icon_rgba(path))
+    } else if let Some(rgba) = shell_image_rgba(&[path.to_string()]).filter(|r| r.0.max(r.1) >= 64) {
+        Some(rgba)
+    } else {
+        shell_icon_rgba(path)
+    };
+    let (w, h, buf) = raw?;
+    Some(normalize_icon_canvas(w, h, buf))
 }
 
 /// 普通程序 / 文件 / 快捷方式回退方案：SHGetFileInfo 取 HICON
@@ -364,10 +480,19 @@ pub fn refresh_icon_for_path(path: &str) -> Option<String> {
     extract_icon_png_b64(&src)
 }
 
-/// 升级配置里已有的低分辨率图标（旧版用 HICON 提取的 32~48px 图标放大后发虚）：
-/// 对未手动更换过图标（custom_icon=false）且边长不超过 48px 的程序磁贴，重新提取 Shell 高清图标。
-/// 返回升级的图标数量。
+/// 升级配置里已有的低清 / 空白边距过大的图标：
+/// - 旧版用 HICON 提取的 32~48px 图标放大后发虚 → 重新提取 Shell 高清图标；
+/// - 内容只占画布一小块（内容边长 < 画布 75%，如 jadx-gui / DownKyi 的图标）→ 重新提取（提取时会自动裁边放大）。
+/// 手动更换过图标（custom_icon=true）的磁贴保持不变。返回升级的图标数量。
 pub fn upgrade_lowres_icons(data: &mut crate::model::AppData) -> usize {
+    fn stats(icon: &str) -> Option<(u32, f32)> {
+        let (w, h, buf) = decode_icon_b64(icon)?;
+        let dim = w.max(h);
+        if dim == 0 {
+            return None;
+        }
+        Some((dim, icon_content_ratio(w, h, &buf)))
+    }
     fn walk(tiles: &mut [crate::model::Tile]) -> usize {
         let mut n = 0;
         for t in tiles {
@@ -377,13 +502,16 @@ pub fn upgrade_lowres_icons(data: &mut crate::model::AppData) -> usize {
                         continue;
                     }
                     let Some(old) = t.icon.as_deref() else { continue };
-                    let old_dim = decode_icon_b64(old).map(|(w, h, _)| w.max(h)).unwrap_or(0);
-                    if old_dim == 0 || old_dim > 48 {
+                    let Some((old_dim, old_ratio)) = stats(old) else { continue };
+                    let low_res = old_dim <= 48;
+                    let padded = old_ratio < PADDED_CONTENT_RATIO;
+                    if !low_res && !padded {
                         continue;
                     }
                     if let Some(new_icon) = refresh_icon_for_path(path) {
-                        let new_dim = decode_icon_b64(&new_icon).map(|(w, h, _)| w.max(h)).unwrap_or(0);
-                        if new_dim > old_dim {
+                        let Some((new_dim, new_ratio)) = stats(&new_icon) else { continue };
+                        let better = new_dim > old_dim || new_ratio > old_ratio + 0.03;
+                        if better {
                             t.icon = Some(new_icon);
                             n += 1;
                         }
@@ -426,4 +554,72 @@ pub fn average_icon_color(path: &str) -> Option<[u8; 3]> {
         return None;
     }
     Some([(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canvas(w: u32, h: u32) -> Vec<u8> {
+        vec![0u8; (w * h * 4) as usize]
+    }
+
+    fn fill_rect(buf: &mut [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32, rgba: [u8; 4]) {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let i = ((y * w + x) * 4) as usize;
+                buf[i..i + 4].copy_from_slice(&rgba);
+            }
+        }
+    }
+
+    #[test]
+    fn trims_padded_icon_and_enlarges_content() {
+        let (w, h) = (128u32, 128u32);
+        let mut buf = canvas(w, h);
+        // 低 alpha 的外框（模拟 jadx 图标边缘的淡边框）：不应计入有效内容
+        for x in 2..126 {
+            for y in [2u32, 125] {
+                buf[((y * w + x) * 4 + 3) as usize] = 60;
+            }
+        }
+        for y in 2..126 {
+            for x in [2u32, 125] {
+                buf[((y * w + x) * 4 + 3) as usize] = 60;
+            }
+        }
+        // 中央 24x24 的彩色徽标
+        fill_rect(&mut buf, w, 52, 52, 75, 75, [220, 60, 40, 255]);
+        assert!(icon_content_ratio(w, h, &buf) < 0.25);
+
+        let (nw, nh, out) = normalize_icon_canvas(w, h, buf);
+        assert_eq!((nw, nh), (256, 256));
+        let r = icon_content_ratio(nw, nh, &out);
+        assert!(r > 0.85, "ratio after normalize = {r}");
+        // 中心仍是原徽标颜色（缩放后保持红/不透明）
+        let c = ((128 * 256 + 128) * 4) as usize;
+        assert!(out[c] > 180 && out[c + 3] > 230);
+    }
+
+    #[test]
+    fn keeps_normally_padded_icon_untouched() {
+        let (w, h) = (64u32, 64u32);
+        let mut buf = canvas(w, h);
+        // 内容占 56/64 = 87.5%，正常留白，不重采样
+        fill_rect(&mut buf, w, 4, 4, 59, 59, [10, 120, 240, 255]);
+        assert!(icon_content_ratio(w, h, &buf) >= PADDED_CONTENT_RATIO);
+        let before = buf.clone();
+        let (nw, nh, out) = normalize_icon_canvas(w, h, buf);
+        assert_eq!((nw, nh), (64, 64));
+        assert_eq!(out, before);
+    }
+
+    #[test]
+    fn empty_icon_is_left_alone() {
+        let (w, h) = (32u32, 32u32);
+        let buf = canvas(w, h);
+        assert_eq!(icon_content_ratio(w, h, &buf), 0.0);
+        let (nw, nh, _) = normalize_icon_canvas(w, h, buf);
+        assert_eq!((nw, nh), (32, 32));
+    }
 }
