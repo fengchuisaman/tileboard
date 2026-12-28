@@ -1172,9 +1172,11 @@ impl TileApp {
                 pos2(rect.max.x - 14.0, rect.max.y),
             ))
         } else {
+            // 右边界给右下角的数量徽标 + 缩放手柄留出空间，避免文字被手柄压住
+            let right_pad = if children.is_empty() { 28.0 } else { 42.0 };
             Some(Rect::from_min_max(
                 pos2(rect.left() + 9.0, rect.bottom() - 26.0),
-                pos2(rect.right() - 28.0, rect.bottom() - 4.0),
+                pos2(rect.right() - right_pad, rect.bottom() - 4.0),
             ))
         };
 
@@ -1190,48 +1192,72 @@ impl TileApp {
             let s = (area.width().min(area.height()) * 0.42).clamp(16.0, 72.0);
             paint_folder_glyph(painter, Rect::from_center_size(area.center(), vec2(s, s)), with_alpha(fg, 185));
         } else {
-            let n = children.len().min(4);
-            let gap = 5.0;
-            let tall = area.height() > area.width() * 1.15;
-            let (cols_n, rows_n): (usize, usize) = if n == 1 {
-                (1, 1)
-            } else if n == 2 {
-                if tall {
-                    (1, 2)
-                } else {
-                    (2, 1)
+            // 自适应网格：尽量把所有子磁贴的缩略图都排进去（例如 5 个就排成 3+2 两行），
+            // 只有数量多到缩略图会小到看不清时，才截断为能清晰容纳的前若干个（角落仍显示总数）
+            const MIN_CELL: f32 = 16.0;
+            let total = children.len();
+            let gap = if area.width().min(area.height()) < 96.0 { 3.0 } else { 4.0 };
+            // 给定显示数量，选让单元格尽量大的行列布局（同样大小时优先行数少、偏横向）
+            let layout_for = |k: usize| -> (usize, f32) {
+                let k = k.max(1);
+                let mut best_cols = 1usize;
+                let mut best_rows = k;
+                let mut best_cell = f32::MIN;
+                for cols in 1..=k {
+                    let rows = k.div_ceil(cols);
+                    let cw = (area.width() - gap * (cols as f32 - 1.0)) / cols as f32;
+                    let ch = (area.height() - gap * (rows as f32 - 1.0)) / rows as f32;
+                    let cell = cw.min(ch);
+                    let better = cell > best_cell + 0.01
+                        || ((cell - best_cell).abs() <= 0.01 && rows < best_rows);
+                    if better {
+                        best_cols = cols;
+                        best_rows = rows;
+                        best_cell = cell;
+                    }
                 }
-            } else {
-                (2, 2)
+                (best_cols, best_cell)
             };
-            let cell_w = (area.width() - gap * (cols_n as f32 - 1.0)) / cols_n as f32;
-            let cell_h = (area.height() - gap * (rows_n as f32 - 1.0)) / rows_n as f32;
-            let mini = cell_w.min(cell_h).clamp(12.0, 52.0);
-            let total_w = cols_n as f32 * mini + (cols_n as f32 - 1.0) * gap;
-            let total_h = rows_n as f32 * mini + (rows_n as f32 - 1.0) * gap;
-            let origin = pos2(area.center().x - total_w / 2.0, area.center().y - total_h / 2.0);
-            for i in 0..n {
-                let c = &children[i];
-                let col = (i % cols_n) as f32;
-                let row = (i / cols_n) as f32;
-                let cr = Rect::from_min_size(
-                    pos2(origin.x + col * (mini + gap), origin.y + row * (mini + gap)),
-                    vec2(mini, mini),
-                );
-                // 不再绘制白色底板，缩略图直接以原始图标完整显示
-                let tex = c.icon.as_deref().and_then(|b| self.icon_tex(ctx, b));
-                if let Some(tex) = tex {
-                    painter.image(
-                        tex,
-                        cr.shrink(mini * 0.04),
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else if c.is_folder() {
-                    paint_folder_glyph(painter, cr.shrink(mini * 0.16), with_alpha(fg, 210));
-                } else {
-                    paint_letter(painter, cr.shrink(mini * 0.08), &c.title, with_alpha(fg, 230));
+            let mut show = total;
+            let (mut cols_n, mut mini) = layout_for(show);
+            while show > 1 && mini < MIN_CELL {
+                show -= 1;
+                let (c, m) = layout_for(show);
+                cols_n = c;
+                mini = m;
+            }
+            let rows_total = show.div_ceil(cols_n).max(1);
+            let total_h = rows_total as f32 * mini + (rows_total as f32 - 1.0) * gap;
+            let mut y = area.center().y - total_h / 2.0;
+            let mut idx = 0usize;
+            for _ in 0..rows_total {
+                let n_row = (show - idx).min(cols_n);
+                if n_row == 0 {
+                    break;
                 }
+                let row_w = n_row as f32 * mini + (n_row as f32 - 1.0) * gap;
+                let mut x = area.center().x - row_w / 2.0;
+                for _ in 0..n_row {
+                    let c = &children[idx];
+                    idx += 1;
+                    let cr = Rect::from_min_size(pos2(x, y), vec2(mini, mini));
+                    x += mini + gap;
+                    // 不再绘制白色底板，缩略图直接以原始图标完整显示
+                    let tex = c.icon.as_deref().and_then(|b| self.icon_tex(ctx, b));
+                    if let Some(tex) = tex {
+                        painter.image(
+                            tex,
+                            cr.shrink(mini * 0.04),
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else if c.is_folder() {
+                        paint_folder_glyph(painter, cr.shrink(mini * 0.16), with_alpha(fg, 210));
+                    } else {
+                        paint_letter(painter, cr.shrink(mini * 0.08), &c.title, with_alpha(fg, 230));
+                    }
+                }
+                y += mini + gap;
             }
         }
 
@@ -1252,7 +1278,7 @@ impl TileApp {
             }
             if !children.is_empty() && !single_row {
                 painter.text(
-                    pos2(rect.right() - 9.0, rect.bottom() - 6.0),
+                    pos2(rect.right() - 21.0, rect.bottom() - 6.0),
                     Align2::RIGHT_BOTTOM,
                     format!("{}", children.len()),
                     FontId::proportional(10.5),
