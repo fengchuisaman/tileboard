@@ -153,6 +153,17 @@ pub fn render(app: &mut TileApp, ctx: &egui::Context, dt: f32) {
     // 同步缩放与窗口物理尺寸/位置
     app.sync_window_geometry(ctx);
 
+    // 窗口被手动拉宽时自动扩展列数（只增不减，尽量利用右侧空白；设置页固定不变）
+    if app.mode == PanelMode::Tiles && app.win_resize.is_none() {
+        let avail_w = ctx.screen_rect().width();
+        let fit = TileApp::fit_columns_for_width(avail_w, app.data.settings.gap);
+        if fit > app.data.settings.columns {
+            app.data.settings.columns = fit;
+            app.mark_dirty();
+            ctx.request_repaint();
+        }
+    }
+
     egui::CentralPanel::default()
         .frame(egui::Frame::default())
         .show(ctx, |ui| {

@@ -1076,13 +1076,23 @@ impl TileApp {
         } else {
             painter.rect_filled(rect, radius, bg);
         }
-        if hovered && interactive && !floating {
-            let stroke = if is_folder {
-                Stroke::new(1.5_f32, with_alpha(pal.accent, 150))
+        if is_folder {
+            // 透明文件夹始终带圆角边框：透明底色下也能看清磁贴的实际范围与占位
+            let stroke = if floating {
+                Stroke::new(1.6_f32, with_alpha(pal.accent, 225))
+            } else if hovered && interactive {
+                Stroke::new(1.8_f32, with_alpha(pal.accent, 180))
             } else {
-                Stroke::new(1.5_f32, with_alpha(fg, 55))
+                Stroke::new(1.2_f32, with_alpha(fg, 78))
             };
             painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+        } else if hovered && interactive && !floating {
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.5_f32, with_alpha(fg, 55)),
+                StrokeKind::Inside,
+            );
         }
 
         match &tile.kind {

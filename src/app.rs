@@ -506,6 +506,14 @@ impl TileApp {
         }
     }
 
+    /// 按当前可用的逻辑宽度计算能容纳的列数（4~10）。
+    /// 窗口被手动拉宽后用它自动增加列数，避免右侧大片空白却放不下磁贴。
+    pub fn fit_columns_for_width(avail_w: f32, gap: f32) -> u32 {
+        let gap = gap.clamp(2.0, 20.0);
+        let fit = ((avail_w - PAD_X * 2.0 + gap) / (CELL + gap)).floor() as i64;
+        fit.clamp(4, 10) as u32
+    }
+
     pub fn geo(&self) -> Geo {
         let cols = self.data.settings.columns.clamp(4, 10);
         let gap = self.data.settings.gap.clamp(2.0, 20.0);
@@ -2061,5 +2069,24 @@ impl eframe::App for TileApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(1000));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_columns_matches_panel_width() {
+        for cols in 4..=10u32 {
+            let gap = 8.0;
+            let panel_w = PAD_X * 2.0 + cols as f32 * CELL + (cols as f32 - 1.0) * gap;
+            assert_eq!(TileApp::fit_columns_for_width(panel_w, gap), cols);
+        }
+        // 例如 804px 物理宽度在 125% DPI 下 = 643.2 逻辑宽度 → 9 列
+        assert_eq!(TileApp::fit_columns_for_width(804.0 / 1.25, 8.0), 9);
+        // 过窄时至少 4 列，过宽时最多 10 列
+        assert_eq!(TileApp::fit_columns_for_width(100.0, 8.0), 4);
+        assert_eq!(TileApp::fit_columns_for_width(3000.0, 8.0), 10);
     }
 }
