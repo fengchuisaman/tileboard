@@ -307,6 +307,52 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
 
     let win_rect = win.map(|w| w.response.rect).unwrap_or(Rect::NOTHING);
 
+    // 浮层打开时从资源管理器 / 桌面拖入文件：落在子文件夹上 → 放进子文件夹，否则放进当前文件夹
+    let dropped_files: Vec<std::path::PathBuf> = ctx.input(|i| {
+        i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
+    });
+    if !dropped_files.is_empty() {
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let mut target_id = fid.clone();
+        let mut target_name = folder.title.clone();
+        if let (Some(pt), Some((grid_rect, cols_f))) = (pointer, grid_geom) {
+            if grid_rect.contains(pt) {
+                for (i, c) in children.iter().enumerate() {
+                    if !c.is_folder() {
+                        continue;
+                    }
+                    let cr = Rect::from_min_size(
+                        pos2(
+                            grid_rect.left() + (i % cols_f) as f32 * (MINI + MGAP),
+                            grid_rect.top() + (i / cols_f) as f32 * (MINI + MGAP),
+                        ),
+                        vec2(MINI, MINI),
+                    );
+                    if cr.contains(pt) {
+                        target_id = c.id.clone();
+                        target_name = c.title.clone();
+                        break;
+                    }
+                }
+            }
+        }
+        app.push_undo("拖入添加到文件夹");
+        let added = app.add_paths_to_folder(&target_id, &dropped_files);
+        if added > 0 {
+            let now = platform::now_secs();
+            app.file_drag_active = false;
+            app.blur_hide_at = Some(now + 1.0);
+            app.refocus_until = now + 1.0;
+            app.refocus_next = 0.0;
+            app.save_now();
+            app.toast(&format!(
+                "已添加 {added} 个磁贴到文件夹「{target_name}」（Ctrl+Z 可撤销）"
+            ));
+            platform::refocus_main_window();
+            ctx.request_repaint();
+        }
+    }
+
     // 鼠标悬浮子磁贴：短暂停留后显示完整名称
     let child_tip_key = "tb_child_name_hover";
     if let Some((id, title, rect)) = child_tip {

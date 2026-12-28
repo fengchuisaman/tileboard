@@ -495,6 +495,20 @@ impl AppData {
         walk(&mut self.tiles, id)
     }
 
+    /// 向指定文件夹（任意层级）追加子磁贴，子磁贴的 col/row 归零；返回实际追加数量。
+    /// 目标不是文件夹时返回 0。
+    pub fn append_children(&mut self, folder_id: &str, tiles: Vec<Tile>) -> usize {
+        let Some(f) = self.find_any_mut(folder_id) else { return 0 };
+        let Some(ch) = f.children_mut() else { return 0 };
+        let n = tiles.len();
+        for mut t in tiles {
+            t.col = 0;
+            t.row = 0;
+            ch.push(t);
+        }
+        n
+    }
+
     /// 返回某磁贴的直接父文件夹 id；位于主面板时返回 None
     pub fn parent_of(&self, id: &str) -> Option<String> {
         fn walk(tiles: &[Tile], id: &str, parent: Option<&str>) -> Option<Option<String>> {
@@ -649,6 +663,20 @@ mod tests {
         assert_eq!(d.find_any(&leaf_id).map(|t| t.title.as_str()), Some("记事本"));
         d.find_any_mut(&inner_id).unwrap().title = "改名".into();
         assert_eq!(d.find_any(&inner_id).unwrap().title, "改名");
+
+        // 拖入文件到（嵌套）文件夹：追加子磁贴并归零 col/row；目标不是文件夹时拒绝
+        let mut a = Tile::new_app(r"C:\a.lnk", "", "A".into());
+        a.col = 5;
+        a.row = 3;
+        let mut b = Tile::new_app(r"C:\b.lnk", "", "B".into());
+        b.col = 2;
+        assert_eq!(d.append_children(&outer_id, vec![a.clone()]), 1);
+        assert_eq!(d.append_children(&inner_id, vec![b, a]), 2);
+        let inner = d.find_any(&inner_id).unwrap().children().unwrap();
+        assert_eq!(inner.len(), 3);
+        assert!(inner.iter().all(|t| t.col == 0 && t.row == 0));
+        assert_eq!(d.append_children(&leaf_id, vec![Tile::new_app(r"C:\c.lnk", "", "C".into())]), 0);
+        assert_eq!(d.append_children("不存在", vec![Tile::new_app(r"C:\d.lnk", "", "D".into())]), 0);
     }
 
     #[test]

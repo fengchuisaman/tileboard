@@ -728,8 +728,8 @@ impl TileApp {
         id
     }
 
-    /// 添加程序/文件磁贴（提取图标、自动配色）
-    pub fn add_path_tile(&mut self, path: &Path, at: Option<(u32, u32)>) -> Option<String> {
+    /// 由文件 / 快捷方式路径构造一个 App 磁贴（标题去后缀、提取高清图标、自动取图标平均色）
+    pub fn build_path_tile(path: &Path) -> Tile {
         // 统一成反斜杠路径（某些拖放来源会给出正斜杠，Shell 图标提取 / ShellExecute 更稳妥）
         let p = path.to_string_lossy().replace('/', "\\");
         let raw_stem = path
@@ -753,7 +753,37 @@ impl TileApp {
             let dark = mix_color(avg, [10, 10, 10], 0.28);
             tile.color = rgb_to_hex(dark);
         }
+        tile
+    }
+
+    /// 添加程序/文件磁贴（提取图标、自动配色）
+    pub fn add_path_tile(&mut self, path: &Path, at: Option<(u32, u32)>) -> Option<String> {
+        let tile = Self::build_path_tile(path);
         Some(self.add_tile(tile, at))
+    }
+
+    /// 把一批拖入的文件 / 快捷方式作为子磁贴加入指定文件夹（支持嵌套与浮层里的任意层级文件夹）
+    /// 返回实际加入的数量
+    pub fn add_paths_to_folder(&mut self, folder_id: &str, paths: &[std::path::PathBuf]) -> usize {
+        let is_folder = self.data.find_any(folder_id).map(|t| t.is_folder()).unwrap_or(false);
+        if !is_folder || paths.is_empty() {
+            return 0;
+        }
+        let tiles: Vec<Tile> = paths.iter().map(|p| Self::build_path_tile(p)).collect();
+        let n = self.data.append_children(folder_id, tiles);
+        if n > 0 {
+            self.mark_dirty();
+        }
+        n
+    }
+
+    /// 拖入文件时指针所在的文件夹（仅主面板顶层文件夹）：返回 (id, 标题, 磁贴矩形)
+    pub fn folder_at_pointer(&self, geo: &Geo, p: egui::Pos2) -> Option<(String, String, Rect)> {
+        self.data
+            .tiles
+            .iter()
+            .find(|t| t.is_folder() && Self::tile_rect(geo, t.col, t.row, t.size).contains(p))
+            .map(|t| (t.id.clone(), t.title.clone(), Self::tile_rect(geo, t.col, t.row, t.size)))
     }
 
     pub fn add_folder_tile(&mut self) -> String {

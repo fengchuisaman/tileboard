@@ -56,25 +56,38 @@ impl TileApp {
                 i.raw.hovered_files.len(),
             )
         });
-        if !dropped.is_empty() {
-            self.push_undo("拖入添加磁贴");
-            let geo0 = self.geo();
-            let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let geo0 = self.geo();
+        let file_pointer = ctx.input(|i| i.pointer.hover_pos());
+        // 文件夹浮层打开时由浮层接管拖入（放到当前文件夹 / 子文件夹），主面板不抢
+        let file_drop_folder = if self.open_folder.is_none() {
+            file_pointer.and_then(|pt| self.folder_at_pointer(&geo0, pt))
+        } else {
+            None
+        };
+        if !dropped.is_empty() && self.open_folder.is_none() {
+            self.push_undo(if file_drop_folder.is_some() { "拖入添加到文件夹" } else { "拖入添加磁贴" });
             let mut added = 0usize;
-            for (i, p) in dropped.iter().enumerate() {
-                let at = if i == 0 {
-                    pointer.and_then(|pt| {
-                        if pt.y > geo0.grid_top {
-                            Some(Self::cell_for_pos(&geo0, pt, 2))
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                };
-                if self.add_path_tile(p, at).is_some() {
-                    added += 1;
+            let mut into_folder: Option<String> = None;
+            if let Some((fid, fname, _)) = &file_drop_folder {
+                // 松手位置在文件夹磁贴上：直接加入该文件夹
+                added = self.add_paths_to_folder(fid, &dropped);
+                into_folder = Some(fname.clone());
+            } else {
+                for (i, p) in dropped.iter().enumerate() {
+                    let at = if i == 0 {
+                        file_pointer.and_then(|pt| {
+                            if pt.y > geo0.grid_top {
+                                Some(Self::cell_for_pos(&geo0, pt, 2))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if self.add_path_tile(p, at).is_some() {
+                        added += 1;
+                    }
                 }
             }
             if added > 0 {
@@ -84,7 +97,11 @@ impl TileApp {
                 self.refocus_until = now + 1.0;
                 self.refocus_next = 0.0;
                 self.save_now();
-                self.toast(&format!("已添加 {added} 个磁贴（Ctrl+Z 可撤销）"));
+                let msg = match into_folder {
+                    Some(fname) => format!("已添加 {added} 个磁贴到文件夹「{fname}」（Ctrl+Z 可撤销）"),
+                    None => format!("已添加 {added} 个磁贴（Ctrl+Z 可撤销）"),
+                };
+                self.toast(&msg);
                 platform::refocus_main_window();
                 ctx.request_repaint();
             }
@@ -506,19 +523,35 @@ impl TileApp {
 
         // 拖入文件悬停时的高亮提示
         if hovering_n > 0 {
-            let full_r = Rect::from_min_size(Pos2::ZERO, vec2(panel_w, panel_h));
-            ui.painter().rect_stroke(
-                full_r.shrink(3.0),
-                CornerRadius::same(10),
-                Stroke::new(2.5_f32, with_alpha(pal.accent, 235)),
-                StrokeKind::Inside,
-            );
-            let msg = format!("松开鼠标：添加 {hovering_n} 个项目为磁贴");
-            let font = FontId::proportional(13.0);
-            let tw = text_width(ui.painter(), &msg, &font) + 28.0;
-            let br = Rect::from_center_size(pos2(panel_w * 0.5, panel_h - 26.0), vec2(tw, 30.0));
-            ui.painter().rect_filled(br, CornerRadius::same(15), with_alpha(pal.accent, 242));
-            ui.painter().text(br.center(), Align2::CENTER_CENTER, msg, font, pal.accent_text);
+            if let Some((_, fname, fr)) = &file_drop_folder {
+                // 悬停在文件夹磁贴上：只高亮该文件夹，提示会把文件放进文件夹
+                ui.painter().rect_stroke(
+                    fr.expand(2.0),
+                    CornerRadius::same(self.radius_u8().saturating_add(2)),
+                    Stroke::new(2.5_f32, with_alpha(pal.accent, 235)),
+                    StrokeKind::Outside,
+                );
+                let msg = format!("松开鼠标：添加 {hovering_n} 个项目到文件夹「{fname}」");
+                let font = FontId::proportional(13.0);
+                let tw = text_width(ui.painter(), &msg, &font) + 28.0;
+                let dr = Rect::from_center_size(pos2(fr.center().x, (fr.max.y + 22.0).min(panel_h - 22.0)), vec2(tw, 30.0));
+                ui.painter().rect_filled(dr, CornerRadius::same(15), with_alpha(pal.accent, 242));
+                ui.painter().text(dr.center(), Align2::CENTER_CENTER, msg, font, pal.accent_text);
+            } else {
+                let full_r = Rect::from_min_size(Pos2::ZERO, vec2(panel_w, panel_h));
+                ui.painter().rect_stroke(
+                    full_r.shrink(3.0),
+                    CornerRadius::same(10),
+                    Stroke::new(2.5_f32, with_alpha(pal.accent, 235)),
+                    StrokeKind::Inside,
+                );
+                let msg = format!("松开鼠标：添加 {hovering_n} 个项目为磁贴");
+                let font = FontId::proportional(13.0);
+                let tw = text_width(ui.painter(), &msg, &font) + 28.0;
+                let br = Rect::from_center_size(pos2(panel_w * 0.5, panel_h - 26.0), vec2(tw, 30.0));
+                ui.painter().rect_filled(br, CornerRadius::same(15), with_alpha(pal.accent, 242));
+                ui.painter().text(br.center(), Align2::CENTER_CENTER, msg, font, pal.accent_text);
+            }
         }
 
         // 清理动画缓存
