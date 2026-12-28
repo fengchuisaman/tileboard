@@ -42,8 +42,11 @@ pub fn draw(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
     let mut dim_clicked = false;
     if modal {
         let size = ctx.screen_rect().size();
+        // 遮罩放在 Background 层（高于主面板、永远低于所有 Middle 浮层/对话框）：
+        // 若与浮层同处 Middle，点过一次遮罩关闭浮层后 egui 会把遮罩永久排到浮层之上，
+        // 导致再次打开文件夹时子磁贴全部点不动（被遮罩拦截）。
         egui::Area::new(Id::new("tb_dim"))
-            .order(egui::Order::Middle)
+            .order(egui::Order::Background)
             .fixed_pos(pos2(0.0, 0.0))
             .show(ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(size, Sense::click());
