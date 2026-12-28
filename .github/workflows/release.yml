@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release 版本标签（例如 v0.1.0）"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (stable, MSVC)
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}"
+          } else {
+            $v = "${{ github.ref_name }}"
+          }
+          $v = $v.Trim()
+          if (-not $v.StartsWith("v")) { $v = "v$v" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Release version: $v"
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path "pkg/TileBoard/Data" | Out-Null
+          Copy-Item "target/release/tileboard.exe" "pkg/TileBoard/TileBoard.exe"
+          Copy-Item "dist/TileBoard/使用说明.txt" "pkg/TileBoard/使用说明.txt"
+          Copy-Item "target/release/tileboard.exe" "pkg/TileBoard-$ver-win64.exe"
+          Compress-Archive -Path "pkg/TileBoard" -DestinationPath "pkg/TileBoard-$ver-portable-win64.zip" -Force
+          Remove-Item -Recurse -Force "pkg/TileBoard"
+          Get-ChildItem "pkg" | Format-Table Name, Length
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: TileBoard ${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: |
+            pkg/TileBoard-${{ steps.ver.outputs.version }}-win64.exe
+            pkg/TileBoard-${{ steps.ver.outputs.version }}-portable-win64.zip
