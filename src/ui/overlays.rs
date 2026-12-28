@@ -100,6 +100,7 @@ enum FolderAct {
     AddFiles,
     AddSubfolder,
     Rename,
+    RefreshIcons,
     Dissolve,
     OpenChild(String),
 }
@@ -146,7 +147,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     acts.push(FolderAct::Close);
                 }
                 let title_font = FontId::proportional(15.0);
-                let max_t = (inner_w - 320.0).max(70.0);
+                let max_t = (inner_w - 430.0).max(60.0);
                 ui.label(
                     RichText::new(fit_text(ui.painter(), &folder.title, &title_font, max_t))
                         .size(15.0)
@@ -162,6 +163,12 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     }
                     if pill_button(ui, pal, "重命名", false, false).clicked() {
                         acts.push(FolderAct::Rename);
+                    }
+                    if pill_button(ui, pal, "刷新缩略图", false, false)
+                        .on_hover_text("重新提取此文件夹（含子文件夹）里所有磁贴的高清图标，更新文件夹缩略图预览")
+                        .clicked()
+                    {
+                        acts.push(FolderAct::RefreshIcons);
                     }
                 });
             });
@@ -204,6 +211,10 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                         }
                         if ui.button("重命名文件夹").clicked() {
                             acts.push(FolderAct::Rename);
+                            ui.close_menu();
+                        }
+                        if ui.button("刷新缩略图").clicked() {
+                            acts.push(FolderAct::RefreshIcons);
                             ui.close_menu();
                         }
                         ui.separator();
@@ -436,6 +447,9 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     buffer: folder.title.clone(),
                     focus: true,
                 });
+            }
+            FolderAct::RefreshIcons => {
+                app.refresh_thumbnails(ctx, Some(&fid));
             }
             FolderAct::Dissolve => app.dissolve_folder(ctx, &fid),
             FolderAct::OpenChild(id) => app.launch_tile(ctx, Some(&fid), &id),

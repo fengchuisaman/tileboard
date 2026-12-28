@@ -1490,6 +1490,61 @@ impl TileApp {
 
     /* ============================ 置顶（记住到配置） / 边框缩放 ============================ */
 
+    /// 重新提取磁贴图标（文件夹磁贴的缩略图来自子磁贴图标）：
+    /// folder_id 为 None 刷新整个面板；Some(fid) 只刷新该文件夹及其所有子文件夹。
+    /// 手动更换过图标（custom_icon）的磁贴保持不变。返回 (发生变化的数量, 尝试刷新的数量)。
+    pub fn refresh_thumbnails(&mut self, ctx: &egui::Context, folder_id: Option<&str>) -> (usize, usize) {
+        let (changed, total) = if let Some(fid) = folder_id {
+            match self.data.find_any_mut(fid).and_then(|f| f.children_mut()) {
+                Some(ch) => Self::refresh_tile_icons(ch),
+                None => (0, 0),
+            }
+        } else {
+            Self::refresh_tile_icons(&mut self.data.tiles)
+        };
+        if changed > 0 {
+            self.mark_dirty();
+            self.save_now();
+        }
+        if total == 0 {
+            self.toast("没有可刷新的磁贴缩略图");
+        } else if changed > 0 {
+            self.toast(&format!("已刷新 {changed} 个缩略图"));
+        } else {
+            self.toast("缩略图已是最新");
+        }
+        ctx.request_repaint();
+        (changed, total)
+    }
+
+    fn refresh_tile_icons(tiles: &mut [Tile]) -> (usize, usize) {
+        let mut changed = 0usize;
+        let mut total = 0usize;
+        for t in tiles.iter_mut() {
+            match &mut t.kind {
+                TileKind::App { path, .. } => {
+                    if t.custom_icon {
+                        continue;
+                    }
+                    total += 1;
+                    if let Some(new_icon) = icons::refresh_icon_for_path(path) {
+                        if t.icon.as_deref() != Some(new_icon.as_str()) {
+                            t.icon = Some(new_icon);
+                            changed += 1;
+                        }
+                    }
+                }
+                TileKind::Folder { children } => {
+                    let (c, n) = Self::refresh_tile_icons(children);
+                    changed += c;
+                    total += n;
+                }
+                _ => {}
+            }
+        }
+        (changed, total)
+    }
+
     /// 切换置顶（写入配置，下次启动自动恢复）
     pub fn toggle_temp_pin(&mut self, ctx: &egui::Context) {
         self.temp_pinned = !self.temp_pinned;

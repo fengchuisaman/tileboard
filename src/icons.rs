@@ -350,6 +350,20 @@ fn find_shortcut_elsewhere(path: &str) -> Option<String> {
     None
 }
 
+/// 按磁贴保存的路径重新提取高清图标：UWP 直接走 AppsFolder；
+/// 文件路径存在直接提取；快捷方式被移动过则按同名文件在桌面 / 开始菜单找回后提取。
+pub fn refresh_icon_for_path(path: &str) -> Option<String> {
+    if uwp_aumid(path).is_some() {
+        return extract_icon_png_b64(path);
+    }
+    let src = if Path::new(path).exists() {
+        path.to_string()
+    } else {
+        find_shortcut_elsewhere(path)?
+    };
+    extract_icon_png_b64(&src)
+}
+
 /// 升级配置里已有的低分辨率图标（旧版用 HICON 提取的 32~48px 图标放大后发虚）：
 /// 对未手动更换过图标（custom_icon=false）且边长不超过 48px 的程序磁贴，重新提取 Shell 高清图标。
 /// 返回升级的图标数量。
@@ -367,16 +381,7 @@ pub fn upgrade_lowres_icons(data: &mut crate::model::AppData) -> usize {
                     if old_dim == 0 || old_dim > 48 {
                         continue;
                     }
-                    // 快捷方式被移动过时按同名文件找回原程序，仅用于重提高清图标
-                    let src = if Path::new(path.as_str()).exists() {
-                        path.clone()
-                    } else {
-                        match find_shortcut_elsewhere(path) {
-                            Some(found) => found,
-                            None => continue,
-                        }
-                    };
-                    if let Some(new_icon) = extract_icon_png_b64(&src) {
+                    if let Some(new_icon) = refresh_icon_for_path(path) {
                         let new_dim = decode_icon_b64(&new_icon).map(|(w, h, _)| w.max(h)).unwrap_or(0);
                         if new_dim > old_dim {
                             t.icon = Some(new_icon);

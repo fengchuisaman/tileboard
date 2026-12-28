@@ -33,6 +33,7 @@ enum BgAction {
     NewFolder,
     NewClock,
     NewTodo,
+    RefreshThumbs,
     AutoArrange,
 }
 
@@ -133,6 +134,10 @@ impl TileApp {
             }
             if ui.button("新建待办磁贴").clicked() {
                 bg_act = Some(BgAction::NewTodo);
+                ui.close_menu();
+            }
+            if ui.button("刷新缩略图").clicked() {
+                bg_act = Some(BgAction::RefreshThumbs);
                 ui.close_menu();
             }
             ui.separator();
@@ -553,6 +558,9 @@ impl TileApp {
                 self.add_todo_tile();
                 self.toast("已添加待办磁贴");
             }
+            BgAction::RefreshThumbs => {
+                self.refresh_thumbnails(ctx, None);
+            }
             BgAction::AutoArrange => self.auto_arrange(),
         }
     }
@@ -624,7 +632,7 @@ impl TileApp {
             p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(7.0, 7.0)), CornerRadius::same(2), c);
         }
 
-        let right_w = 166.0;
+        let right_w = 258.0;
         let field_rect = Rect::from_min_max(
             pos2(lx + 26.0, bar.center().y - 15.0),
             pos2(bar.max.x - PAD_X - right_w, bar.center().y + 15.0),
@@ -659,6 +667,7 @@ impl TileApp {
         );
         let mut act: Option<BgAction> = None;
         let mut pin_clicked = false;
+        let mut refresh_clicked = false;
         let mode_now = self.mode;
         let _ = mode_now;
         let pinned_now = self.temp_pinned;
@@ -676,6 +685,12 @@ impl TileApp {
                 }
                 if pill_button(ui, pal, "设置", false, false).clicked() {
                     self.mode = PanelMode::Settings;
+                }
+                if pill_button(ui, pal, "刷新缩略图", false, false)
+                    .on_hover_text("重新提取所有磁贴的高清图标与文件夹缩略图（不会覆盖手动更换的图标）")
+                    .clicked()
+                {
+                    refresh_clicked = true;
                 }
                 #[allow(deprecated)]
                 ui.menu_button(RichText::new("＋ 添加").size(13.0), |ui| {
@@ -708,6 +723,9 @@ impl TileApp {
         );
         if pin_clicked {
             self.toggle_temp_pin(ctx);
+        }
+        if refresh_clicked {
+            self.refresh_thumbnails(ctx, None);
         }
         act
     }
