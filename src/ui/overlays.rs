@@ -1,0 +1,835 @@
+//! 覆盖层：文件夹浮层、待办管理、重命名/网址/导入对话框、提示条
+
+use crate::app::*;
+use crate::model::*;
+use crate::platform;
+use crate::ui::grid::{build_tile_menu, paint_letter, TileCtxAction};
+use crate::ui::widgets::*;
+use crate::ui::Palette;
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextureId,
+};
+
+fn dialog_frame(pal: &Palette) -> egui::Frame {
+    egui::Frame::default()
+        .fill(pal.card)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(16))
+        .stroke(Stroke::new(1.0_f32, pal.border))
+}
+
+/// 对话框内容自适应：限制在当前窗口可用高度内，内容过高时内部滚动，保证按钮始终可达
+fn fit_dialog_body(ui: &mut egui::Ui, body_w: f32, body_h: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.set_width(body_w);
+    egui::ScrollArea::vertical()
+        .max_height(body_h.max(80.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_width(body_w);
+            add(ui);
+        });
+}
+
+pub fn draw(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
+    let modal = app.open_folder.is_some()
+        || app.todo_open
+        || app.rename_dialog.is_some()
+        || app.url_dialog.is_some()
+        || app.pending_import.is_some();
+
+    let mut dim_clicked = false;
+    if modal {
+        let size = ctx.screen_rect().size();
+        egui::Area::new(Id::new("tb_dim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(14), Color32::from_black_alpha(115));
+                if resp.clicked() {
+                    dim_clicked = true;
+                }
+            });
+    }
+    // 点击灰色遮罩空白处：关闭文件夹 / 待办浮层，避免「灰屏无法操作」
+    if dim_clicked {
+        if app.open_folder.is_some() {
+            app.open_folder = None;
+            app.drag = None;
+        } else if app.todo_open {
+            app.todo_open = false;
+            app.todo_drag = None;
+        }
+    }
+
+    if let Some(fid) = app.open_folder.clone() {
+        draw_folder(app, ctx, pal, fid);
+    }
+    if app.todo_open {
+        draw_todo(app, ctx, pal);
+    }
+    if app.rename_dialog.is_some() {
+        draw_rename(app, ctx, pal);
+    }
+    if app.url_dialog.is_some() {
+        draw_url_dialog(app, ctx, pal);
+    }
+    if app.pending_import.is_some() {
+        draw_import_dialog(app, ctx, pal);
+    }
+    draw_toast(app, ctx, pal);
+}
+
+/* ============================ 文件夹浮层 ============================ */
+
+enum FolderAct {
+    Close,
+    AddFiles,
+    Rename,
+    Dissolve,
+    OpenChild(String),
+}
+
+const MINI: f32 = 84.0;
+const MGAP: f32 = 8.0;
+
+fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: String) {
+    let Some(folder) = app.data.tiles.iter().find(|t| t.id == fid).cloned() else {
+        app.open_folder = None;
+        return;
+    };
+    let children: Vec<Tile> = match &folder.kind {
+        TileKind::Folder { children } => children.clone(),
+        _ => {
+            app.open_folder = None;
+            return;
+        }
+    };
+    let content = ctx.screen_rect();
+    let win_w = (content.width() - 24.0).max(260.0);
+    // 列表高度按当前窗口可用高度收缩，窗口较矮时在列表内滚动，避免对话框超出窗口
+    let list_max_h = (content.height() - 100.0).max(60.0);
+
+    let mut acts: Vec<FolderAct> = Vec::new();
+    let mut ctx_acts: Vec<TileCtxAction> = Vec::new();
+    let mut grid_geom: Option<(Rect, usize)> = None;
+    let mut child_tip: Option<(String, String, Rect)> = None;
+
+    let inner_w = win_w - 32.0;
+    let win = egui::Window::new("tb_folder_win")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(win_w)
+        .max_width(win_w)
+        .frame(dialog_frame(pal))
+        .show(ctx, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                if pill_button(ui, pal, "← 返回", false, false).clicked() {
+                    acts.push(FolderAct::Close);
+                }
+                let title_font = FontId::proportional(15.0);
+                let max_t = (inner_w - 240.0).max(80.0);
+                ui.label(
+                    RichText::new(fit_text(ui.painter(), &folder.title, &title_font, max_t))
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.label(RichText::new(format!("{} 项", children.len())).size(11.5).color(pal.dim));
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, pal, "＋ 添加", true, false).clicked() {
+                        acts.push(FolderAct::AddFiles);
+                    }
+                    if pill_button(ui, pal, "重命名", false, false).clicked() {
+                        acts.push(FolderAct::Rename);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("点击打开 · 拖动可排序，拖出窗口可移回主面板 · 右键更多操作")
+                    .size(11.0)
+                    .color(pal.dim),
+            );
+            ui.add_space(4.0);
+
+            let avail_w = ui.available_width();
+            let cols_f = (((avail_w + MGAP) / (MINI + MGAP)).floor() as usize).max(1);
+            let rows_f = children.len().div_ceil(cols_f).max(1);
+            let grid_h = rows_f as f32 * (MINI + MGAP) - MGAP;
+
+            egui::ScrollArea::vertical()
+                .max_height(list_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let (grid_rect, _) =
+                        ui.allocate_exact_size(vec2(avail_w, grid_h.max(84.0)), Sense::hover());
+                    grid_geom = Some((grid_rect, cols_f));
+
+                    // 背景右键（先注册，子磁贴在上层）
+                    let bg_r = ui.interact(
+                        Rect::from_min_size(grid_rect.min, vec2(avail_w, grid_h.max(84.0))),
+                        Id::new("tb_folder_bg"),
+                        Sense::click(),
+                    );
+                    #[allow(deprecated)]
+                    bg_r.context_menu(|ui| {
+                        if ui.button("添加程序 / 文件到此文件夹…").clicked() {
+                            acts.push(FolderAct::AddFiles);
+                            ui.close_menu();
+                        }
+                        if ui.button("重命名文件夹").clicked() {
+                            acts.push(FolderAct::Rename);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("解散文件夹").clicked() {
+                            acts.push(FolderAct::Dissolve);
+                            ui.close_menu();
+                        }
+                    });
+
+                    if children.is_empty() {
+                        ui.painter().text(
+                            grid_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "文件夹为空\n点击右上角「＋ 添加」，或把主面板的磁贴拖进来",
+                            FontId::proportional(12.0),
+                            pal.dim,
+                        );
+                    }
+
+                    let dragging_id = app
+                        .drag
+                        .as_ref()
+                        .filter(|d| matches!(&d.source, DragSource::Folder(f) if *f == fid))
+                        .map(|d| d.id.clone());
+
+                    for (i, child) in children.iter().enumerate() {
+                        let col = (i % cols_f) as f32;
+                        let row = (i / cols_f) as f32;
+                        let crect = Rect::from_min_size(
+                            pos2(grid_rect.left() + col * (MINI + MGAP), grid_rect.top() + row * (MINI + MGAP)),
+                            vec2(MINI, MINI),
+                        );
+                        let resp = ui.interact(crect, Id::new(("tb_child", child.id.as_str())), Sense::click_and_drag());
+                        if resp.hovered()
+                            && dragging_id.as_deref() != Some(child.id.as_str())
+                            && app.drag.is_none()
+                            && !child.title.trim().is_empty()
+                        {
+                            child_tip = Some((child.id.clone(), child.title.clone(), crect));
+                        }
+                        if dragging_id.as_deref() == Some(child.id.as_str()) {
+                            // 被拖拽中的子磁贴，不在此处绘制（由浮动层绘制）
+                        } else {
+                            let tex = child.icon.as_deref().and_then(|b| app.icon_tex(ctx, b));
+                            let bg0 = tile_bg(child);
+                            let bg = if resp.hovered() { mixc(bg0, Color32::WHITE, 0.12) } else { bg0 };
+                            paint_mini(ui.painter(), pal, child, crect, tex, bg, 8);
+                            if resp.hovered() {
+                                ui.painter().rect_stroke(crect, CornerRadius::same(8), Stroke::new(1.5_f32, with_alpha(Color32::WHITE, 70)), StrokeKind::Inside);
+                            }
+                            if resp.drag_started() {
+                                let pointer = ctx
+                                    .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+                                    .unwrap_or(crect.center());
+                                app.drag = Some(DragState {
+                                    source: DragSource::Folder(fid.clone()),
+                                    id: child.id.clone(),
+                                    grab: pointer - crect.min,
+                                    tile_rect: crect,
+                                    target: None,
+                                    hover_folder: None,
+                                    hover_merge: None,
+                                    hover_outside_folder: false,
+                                });
+                            } else if resp.clicked() {
+                                acts.push(FolderAct::OpenChild(child.id.clone()));
+                            }
+                            #[allow(deprecated)]
+                            resp.context_menu(|ui| {
+                                build_tile_menu(ui, pal, child, Some(&fid), &mut ctx_acts);
+                            });
+                        }
+                    }
+                });
+        });
+
+    let win_rect = win.map(|w| w.response.rect).unwrap_or(Rect::NOTHING);
+
+    // 鼠标悬浮子磁贴：短暂停留后显示完整名称
+    let child_tip_key = "tb_child_name_hover";
+    if let Some((id, title, rect)) = child_tip {
+        if win_rect.is_positive() && hover_tip_ready(ctx, child_tip_key, &id, 0.22) {
+            paint_name_tooltip(ctx, &title, rect, win_rect.expand(4.0));
+        }
+    } else {
+        hover_tip_clear(ctx, child_tip_key);
+    }
+
+    /* ---- 子磁贴拖入拖出 ---- */
+    let mut floating: Option<(Tile, Rect, bool)> = None;
+    if let Some(d) = app.drag.clone() {
+        if matches!(&d.source, DragSource::Folder(f) if *f == fid) {
+            let pointer = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+            let down = ctx.input(|i| i.pointer.primary_down());
+            if let Some(p) = pointer {
+                let inside_win = win_rect.contains(p);
+                let mut d2 = d.clone();
+                d2.tile_rect = Rect::from_min_size(p - d2.grab, d2.tile_rect.size());
+                d2.hover_outside_folder = !inside_win;
+                app.drag = Some(d2.clone());
+                if down {
+                    if inside_win {
+                        if let Some((grid_rect, cols_f)) = grid_geom {
+                            if let TileKind::Folder { children: ch } =
+                                &app.data.tiles.iter().find(|t| t.id == fid).map(|t| t.kind.clone()).unwrap_or(TileKind::Clock)
+                            {
+                                let n = ch.len();
+                                if n > 0 {
+                                    let col_f = ((p.x - grid_rect.left()) / (MINI + MGAP)).floor().max(0.0) as usize;
+                                    let row_f = ((p.y - grid_rect.top()) / (MINI + MGAP)).floor().max(0.0) as usize;
+                                    let target = (col_f + row_f * cols_f).min(n - 1);
+                                    if let Some(cur) = ch.iter().position(|c| c.id == d2.id) {
+                                        if cur != target {
+                                            app.reorder_folder_child(&fid, cur, target);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                } else {
+                    app.drag = None;
+                    if !inside_win {
+                        let geo = app.geo();
+                        let at = if p.y > geo.grid_top {
+                            Some(TileApp::cell_for_pos(&geo, p, 1))
+                        } else {
+                            None
+                        };
+                        app.move_child_to_main(ctx, &fid, &d2.id, at);
+                    }
+                }
+                if let Some(child) = children.iter().find(|c| c.id == d.id) {
+                    floating = Some((child.clone(), d2.tile_rect, d2.hover_outside_folder));
+                }
+            } else if !down {
+                app.drag = None;
+            }
+        }
+    }
+
+    // 浮动绘制（Tooltip 层）
+    if let Some((child, rect, outside)) = floating {
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("tb_drag_child")));
+        let tex = child.icon.as_deref().and_then(|b| app.icon_tex(ctx, b));
+        let bg = mixc(tile_bg(&child), Color32::WHITE, 0.10);
+        paint_mini(&painter, pal, &child, rect, tex, bg, 8);
+        if outside {
+            let font = FontId::proportional(12.0);
+            let msg = "松开：移回主面板";
+            let w = text_width(&painter, msg, &font) + 20.0;
+            let br = Rect::from_center_size(pos2(rect.center().x, rect.bottom() + 16.0), vec2(w, 24.0));
+            painter.rect_filled(br, CornerRadius::same(12), with_alpha(pal.accent, 235));
+            painter.text(br.center(), Align2::CENTER_CENTER, msg, font, pal.accent_text);
+        }
+    }
+
+    for a in acts {
+        match a {
+            FolderAct::Close => {
+                app.open_folder = None;
+                app.drag = None;
+            }
+            FolderAct::AddFiles => app.add_files_to_folder(ctx, &fid),
+            FolderAct::Rename => {
+                app.rename_dialog = Some(RenameDialog {
+                    container: None,
+                    tile_id: fid.clone(),
+                    buffer: folder.title.clone(),
+                    focus: true,
+                });
+            }
+            FolderAct::Dissolve => app.dissolve_folder(ctx, &fid),
+            FolderAct::OpenChild(id) => app.launch_tile(ctx, Some(&fid), &id),
+        }
+    }
+    if !ctx_acts.is_empty() {
+        app.apply_tile_actions(ctx, ctx_acts);
+    }
+}
+
+fn paint_mini(painter: &egui::Painter, _pal: &Palette, tile: &Tile, rect: Rect, tex: Option<TextureId>, bg: Color32, radius: u8) {
+    let fg = text_on(tile_bg(tile));
+    painter.rect_filled(rect, CornerRadius::same(radius), bg);
+    let irect = Rect::from_center_size(
+        pos2(rect.center().x, rect.top() + rect.height() * 0.40),
+        vec2(34.0, 34.0),
+    );
+    if let Some(tex) = tex {
+        painter.image(
+            tex,
+            irect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        paint_letter(painter, irect, &tile.title, fg);
+    }
+    let font = FontId::proportional(10.5);
+    let txt = fit_text(painter, &tile.title, &font, rect.width() - 8.0);
+    painter.text(
+        pos2(rect.center().x, rect.bottom() - 6.0),
+        Align2::CENTER_BOTTOM,
+        txt,
+        font,
+        fg,
+    );
+}
+
+/* ============================ 待办管理浮层 ============================ */
+
+fn draw_todo(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
+    let content = ctx.screen_rect();
+    let win_w = (content.width() - 24.0).max(260.0);
+    let list_max_h = (content.height() - 122.0).max(64.0);
+    let inner_w = win_w - 32.0;
+
+    let mut close = false;
+    let mut add_now = false;
+    let mut clear_done = false;
+    let mut toggle_id: Option<String> = None;
+    let mut delete_id: Option<String> = None;
+    let mut row_rects: Vec<Rect> = Vec::new();
+    let focus_input = app.todo_focus;
+
+    let todos: Vec<TodoItem> = app.data.todos.clone();
+    let pending_count = todos.iter().filter(|t| !t.done).count();
+    let has_done = todos.iter().any(|t| t.done);
+
+    egui::Window::new("tb_todo_win")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(win_w)
+        .max_width(win_w)
+        .frame(dialog_frame(pal))
+        .show(ctx, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                if pill_button(ui, pal, "← 返回", false, false).clicked() {
+                    close = true;
+                }
+                ui.label(RichText::new("待办事项").size(15.0).strong());
+                ui.label(RichText::new(format!("待完成 {pending_count}")).size(11.5).color(pal.dim));
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if has_done && pill_button(ui, pal, "清除已完成", false, true).clicked() {
+                        clear_done = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            // 输入行
+            ui.horizontal(|ui| {
+                let btn_w = 66.0;
+                let field_w = (ui.available_width() - btn_w - 10.0).max(120.0);
+                let resp = egui::Frame::default()
+                    .fill(pal.field)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.todo_input)
+                                .frame(false)
+                                .desired_width(field_w - 22.0)
+                                .hint_text(RichText::new("添加待办，回车确认").color(pal.dim).size(13.0))
+                                .font(FontId::proportional(13.0)),
+                        )
+                    })
+                    .inner;
+                if focus_input {
+                    resp.request_focus();
+                    app.todo_focus = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    add_now = true;
+                }
+                if pill_button(ui, pal, "添加", true, false).clicked() {
+                    add_now = true;
+                }
+            });
+            ui.add_space(6.0);
+
+            // 列表
+            egui::ScrollArea::vertical()
+                .max_height(list_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if todos.is_empty() {
+                        ui.add_space(16.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("还没有待办事项，输入内容后回车即可添加").color(pal.dim).size(12.5));
+                        });
+                        ui.add_space(10.0);
+                    }
+                    let mut done_header_shown = false;
+                    for (idx, item) in todos.iter().enumerate() {
+                        if item.done && !done_header_shown {
+                            done_header_shown = true;
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("已完成 · {}", todos.len() - idx)).size(11.5).color(pal.dim));
+                            ui.add_space(2.0);
+                        }
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(7), pal.hover);
+                        }
+                        let cy = rect.center().y;
+                        // 拖拽手柄
+                        if !item.done {
+                            let handle_rect = Rect::from_center_size(pos2(rect.left() + 14.0, cy), vec2(20.0, 26.0));
+                            let hresp = ui.interact(
+                                handle_rect,
+                                Id::new(("tb_todo_handle", item.id.as_str())),
+                                Sense::click_and_drag(),
+                            );
+                            let hc = with_alpha(pal.dim, if hresp.hovered() || app.todo_drag == Some(idx) { 255 } else { 150 });
+                            for k in [-4.0f32, 0.0, 4.0] {
+                                ui.painter().line_segment(
+                                    [pos2(handle_rect.center().x + k, cy - 5.0), pos2(handle_rect.center().x + k, cy + 5.0)],
+                                    Stroke::new(1.5_f32, hc),
+                                );
+                            }
+                            if hresp.drag_started() {
+                                app.todo_drag = Some(idx);
+                            }
+                        }
+                        // 勾选
+                        let chk_rect = Rect::from_center_size(pos2(rect.left() + 40.0, cy), vec2(24.0, 28.0));
+                        let cresp = ui.interact(chk_rect, Id::new(("tb_todo_chk", item.id.as_str())), Sense::click());
+                        paint_checkbox(ui.painter(), chk_rect.center(), 7.5, item.done, pal.accent, Color32::WHITE);
+                        if cresp.clicked() {
+                            toggle_id = Some(item.id.clone());
+                        }
+                        // 文本
+                        let font = FontId::proportional(13.0);
+                        let tx = rect.left() + 60.0;
+                        let max_w = rect.width() - 60.0 - 34.0;
+                        let text = fit_text(ui.painter(), &item.text, &font, max_w);
+                        let col = if item.done { pal.dim } else { pal.text };
+                        ui.painter().text(pos2(tx, cy), Align2::LEFT_CENTER, &text, font.clone(), col);
+                        if item.done {
+                            let w = text_width(ui.painter(), &text, &font);
+                            ui.painter().line_segment([pos2(tx, cy), pos2(tx + w, cy)], Stroke::new(1.0_f32, pal.dim));
+                        }
+                        // 删除
+                        let del_rect = Rect::from_center_size(pos2(rect.right() - 16.0, cy), vec2(24.0, 24.0));
+                        let dresp = ui.interact(del_rect, Id::new(("tb_todo_del", item.id.as_str())), Sense::click());
+                        let dc = if dresp.hovered() {
+                            if dresp.hovered() {
+                                ui.painter().circle_filled(del_rect.center(), 11.0, with_alpha(pal.danger, 45));
+                            }
+                            pal.danger
+                        } else {
+                            pal.dim
+                        };
+                        let q = 4.0;
+                        let dc_ = del_rect.center();
+                        ui.painter().line_segment([pos2(dc_.x - q, dc_.y - q), pos2(dc_.x + q, dc_.y + q)], Stroke::new(1.6_f32, dc));
+                        ui.painter().line_segment([pos2(dc_.x - q, dc_.y + q), pos2(dc_.x + q, dc_.y - q)], Stroke::new(1.6_f32, dc));
+                        if dresp.clicked() {
+                            delete_id = Some(item.id.clone());
+                        }
+                        if !item.done {
+                            row_rects.push(rect);
+                        }
+                    }
+                });
+        });
+
+    // 拖拽排序处理
+    let pointer = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+    let down = ctx.input(|i| i.pointer.primary_down());
+    if let Some(from) = app.todo_drag {
+        if down {
+            if let Some(p) = pointer {
+                for (i, r) in row_rects.iter().enumerate() {
+                    if r.contains(p) && i != from && i < pending_count && from < pending_count {
+                        app.reorder_todo(from, i);
+                        app.todo_drag = Some(i);
+                        break;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        } else {
+            app.todo_drag = None;
+        }
+    }
+
+    if let Some(id) = toggle_id {
+        app.toggle_todo(&id);
+    }
+    if let Some(id) = delete_id {
+        app.delete_todo(&id);
+    }
+    if clear_done {
+        app.clear_done_todos();
+        app.toast("已清除已完成的待办");
+    }
+    if add_now {
+        let text = app.todo_input.clone();
+        if !text.trim().is_empty() {
+            app.add_todo(&text);
+            app.todo_input.clear();
+        }
+        app.todo_focus = true;
+        ctx.request_repaint();
+    }
+    if close {
+        app.todo_open = false;
+        app.todo_drag = None;
+    }
+}
+
+/* ============================ 重命名对话框 ============================ */
+
+fn draw_rename(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
+    let mut confirm = false;
+    let mut cancel = false;
+    {
+        let Some(d) = app.rename_dialog.as_mut() else { return };
+        let content = ctx.screen_rect();
+        let win_w = (content.width() - 24.0).clamp(280.0, 330.0);
+        let body_w = win_w - 32.0;
+        let body_h = (content.height() - 48.0).max(80.0);
+        egui::Window::new("tb_rename_win")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(win_w)
+            .max_width(win_w)
+            .frame(dialog_frame(pal))
+            .show(ctx, |ui| {
+                fit_dialog_body(ui, body_w, body_h, |ui| {
+                    ui.label(RichText::new("重命名").size(14.0).strong());
+                    ui.add_space(6.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut d.buffer)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("输入名称")
+                            .font(FontId::proportional(13.5)),
+                    );
+                    if d.focus {
+                        resp.request_focus();
+                        d.focus = false;
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        confirm = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_button(ui, pal, "确定", true, false).clicked() {
+                            confirm = true;
+                        }
+                        if pill_button(ui, pal, "取消", false, false).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+    }
+    if confirm {
+        if let Some(d) = app.rename_dialog.take() {
+            app.rename_apply(d.container.as_deref(), &d.tile_id, &d.buffer);
+            app.save_now();
+        }
+    } else if cancel {
+        app.rename_dialog = None;
+    }
+}
+
+/* ============================ 新建网址对话框 ============================ */
+
+fn draw_url_dialog(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
+    let mut confirm = false;
+    let mut cancel = false;
+    {
+        let Some(d) = app.url_dialog.as_mut() else { return };
+        let content = ctx.screen_rect();
+        let win_w = (content.width() - 24.0).clamp(280.0, 360.0);
+        let body_w = win_w - 32.0;
+        let body_h = (content.height() - 48.0).max(80.0);
+        egui::Window::new("tb_url_win")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(win_w)
+            .max_width(win_w)
+            .frame(dialog_frame(pal))
+            .show(ctx, |ui| {
+                fit_dialog_body(ui, body_w, body_h, |ui| {
+                    ui.label(RichText::new("新建网址磁贴").size(14.0).strong());
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("网址").size(11.5).color(pal.dim));
+                    let r1 = ui.add(
+                        egui::TextEdit::singleline(&mut d.url)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("https://example.com")
+                            .font(FontId::proportional(13.5)),
+                    );
+                    if d.focus {
+                        r1.request_focus();
+                        d.focus = false;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("标题（留空则用域名）").size(11.5).color(pal.dim));
+                    let r2 = ui.add(
+                        egui::TextEdit::singleline(&mut d.title)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("例如：哔哩哔哩")
+                            .font(FontId::proportional(13.5)),
+                    );
+                    if r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        confirm = true;
+                    }
+                    if let Some(err) = &d.error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(11.5).color(pal.danger));
+                    }
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_button(ui, pal, "添加", true, false).clicked() {
+                            confirm = true;
+                        }
+                        if pill_button(ui, pal, "取消", false, false).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+    }
+    if cancel {
+        app.url_dialog = None;
+        return;
+    }
+    if confirm {
+        let Some(d) = app.url_dialog.as_ref() else { return };
+        let url = platform::normalize_url(&d.url);
+        let raw_url = d.url.trim().to_string();
+        let mut title = d.title.trim().to_string();
+        if raw_url.is_empty() {
+            if let Some(d) = app.url_dialog.as_mut() {
+                d.error = Some("请输入网址".into());
+            }
+            return;
+        }
+        if title.is_empty() {
+            let host = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_start_matches("file://")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("www.")
+                .to_string();
+            title = if host.is_empty() { "网址".into() } else { host };
+        }
+        let tile = Tile::new_url(&url, title.clone());
+        app.url_dialog = None;
+        app.add_tile(tile, None);
+        app.save_now();
+        app.toast(&format!("已添加网址磁贴「{title}」"));
+    }
+}
+
+/* ============================ 导入确认对话框 ============================ */
+
+fn draw_import_dialog(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
+    let Some(p) = app.pending_import.as_ref() else { return };
+    let tiles_n = p.data.tiles.len();
+    let todos_n = p.data.todos.len();
+    let mut mode = p.mode;
+    let mut include = p.include_settings;
+    let mut confirm = false;
+    let mut cancel = false;
+
+    let content = ctx.screen_rect();
+    let win_w = (content.width() - 24.0).clamp(280.0, 360.0);
+    let body_w = win_w - 32.0;
+    let body_h = (content.height() - 48.0).max(80.0);
+    egui::Window::new("tb_import_win")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(win_w)
+        .max_width(win_w)
+        .frame(dialog_frame(pal))
+        .show(ctx, |ui| {
+            fit_dialog_body(ui, body_w, body_h, |ui| {
+                ui.label(RichText::new("导入数据").size(14.0).strong());
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("文件包含 {tiles_n} 个磁贴、{todos_n} 条待办")).size(12.0).color(pal.dim));
+                ui.add_space(8.0);
+                ui.radio_value(&mut mode, ImportMode::Overwrite, "覆盖导入（替换当前全部磁贴与待办）");
+                ui.radio_value(&mut mode, ImportMode::Merge, "合并导入（追加到当前数据）");
+                ui.add_space(6.0);
+                if mode == ImportMode::Overwrite {
+                    ui.checkbox(&mut include, "同时恢复外观与快捷键设置");
+                }
+                ui.add_space(10.0);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, pal, "确认导入", true, false).clicked() {
+                        confirm = true;
+                    }
+                    if pill_button(ui, pal, "取消", false, false).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        });
+
+    if cancel {
+        app.pending_import = None;
+    } else if confirm {
+        if let Some(pp) = app.pending_import.as_mut() {
+            pp.mode = mode;
+            pp.include_settings = include && mode == ImportMode::Overwrite;
+        }
+        app.apply_import(ctx);
+    }
+}
+
+/* ============================ 提示条 ============================ */
+
+fn draw_toast(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
+    let Some((msg, _)) = &app.toast else { return };
+    let msg = msg.clone();
+    egui::Area::new(Id::new("tb_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_BOTTOM, [0.0, -12.0])
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::default()
+                .fill(with_alpha(pal.card, 248))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::symmetric(14, 6))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(msg).size(12.5).color(pal.text));
+                });
+        });
+}
