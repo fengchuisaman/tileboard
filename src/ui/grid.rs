@@ -1027,7 +1027,9 @@ impl TileApp {
         let hovered = resp.as_ref().map(|r| r.hovered()).unwrap_or(false);
         let radius = CornerRadius::same(self.radius_u8());
         let bg0 = tile_bg(tile);
-        let fg = text_on(bg0);
+        let is_folder = matches!(tile.kind, TileKind::Folder { .. });
+        // 文件夹磁贴透明显示，让内部图标缩略图直接透出来；文字用主题前景色保证可读
+        let fg = if is_folder { pal.text } else { text_on(bg0) };
         let mut bg = bg0;
         if hovered && !floating {
             bg = mixc(bg, Color32::WHITE, 0.10);
@@ -1039,9 +1041,23 @@ impl TileApp {
         if floating {
             painter.rect_filled(rect.translate(vec2(0.0, 7.0)).expand(2.0), radius, Color32::from_black_alpha(70));
         }
-        painter.rect_filled(rect, radius, bg);
+        if is_folder {
+            // 默认完全透明；仅悬停 / 拖动时给一层很淡的底色提示可交互
+            if floating {
+                painter.rect_filled(rect, radius, with_alpha(bg, 205));
+            } else if hovered {
+                painter.rect_filled(rect, radius, with_alpha(bg0, 52));
+            }
+        } else {
+            painter.rect_filled(rect, radius, bg);
+        }
         if hovered && interactive && !floating {
-            painter.rect_stroke(rect, radius, Stroke::new(1.5_f32, with_alpha(fg, 55)), StrokeKind::Inside);
+            let stroke = if is_folder {
+                Stroke::new(1.5_f32, with_alpha(pal.accent, 150))
+            } else {
+                Stroke::new(1.5_f32, with_alpha(fg, 55))
+            };
+            painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
         }
 
         match &tile.kind {
@@ -1172,7 +1188,7 @@ impl TileApp {
 
         if children.is_empty() {
             let s = (area.width().min(area.height()) * 0.42).clamp(16.0, 72.0);
-            paint_folder_glyph(painter, Rect::from_center_size(area.center(), vec2(s, s)), fg);
+            paint_folder_glyph(painter, Rect::from_center_size(area.center(), vec2(s, s)), with_alpha(fg, 185));
         } else {
             let n = children.len().min(4);
             let gap = 5.0;
@@ -1202,19 +1218,19 @@ impl TileApp {
                     pos2(origin.x + col * (mini + gap), origin.y + row * (mini + gap)),
                     vec2(mini, mini),
                 );
-                painter.rect_filled(cr, CornerRadius::same(5), with_alpha(Color32::WHITE, 34));
+                // 不再绘制白色底板，缩略图直接以原始图标完整显示
                 let tex = c.icon.as_deref().and_then(|b| self.icon_tex(ctx, b));
                 if let Some(tex) = tex {
                     painter.image(
                         tex,
-                        cr.shrink(mini * 0.14),
+                        cr.shrink(mini * 0.04),
                         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
                 } else if c.is_folder() {
-                    paint_folder_glyph(painter, cr.shrink(mini * 0.18), fg);
+                    paint_folder_glyph(painter, cr.shrink(mini * 0.16), with_alpha(fg, 210));
                 } else {
-                    paint_letter(painter, cr.shrink(mini * 0.14), &c.title, fg);
+                    paint_letter(painter, cr.shrink(mini * 0.08), &c.title, with_alpha(fg, 230));
                 }
             }
         }
