@@ -265,6 +265,8 @@ impl TileApp {
         }
 
         let (mut data, _existed) = store::load_data(&dir);
+        // 旧版用 HICON 提取的图标只有 32~48px，放大后发虚；启动时自动升级为 Shell 高清图标
+        let upgraded_icons = icons::upgrade_lowres_icons(&mut data);
         data.settings.columns = data.settings.columns.clamp(4, 10);
         data.settings.gap = data.settings.gap.clamp(2.0, 20.0);
         data.settings.opacity = data.settings.opacity.clamp(0.5, 1.0);
@@ -369,6 +371,9 @@ impl TileApp {
             app.visible = true;
             app.mode = PanelMode::Tiles;
             app.pending_show = true;
+        }
+        if upgraded_icons > 0 {
+            app.save_now();
         }
         app
     }
@@ -917,6 +922,7 @@ impl TileApp {
             Some(b64) => {
                 if let Some(t) = Self::find_tile_mut(&mut self.data, container.as_deref(), &id) {
                     t.icon = Some(b64);
+                    t.custom_icon = true;
                     self.mark_dirty();
                 }
                 self.toast("图标已更换");

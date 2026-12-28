@@ -182,6 +182,7 @@ mod tests {
             row,
             color: String::new(),
             icon: None,
+            custom_icon: false,
         }
     }
 
@@ -296,6 +297,7 @@ mod free_size_tests {
             row,
             color: String::new(),
             icon: None,
+            custom_icon: false,
         }
     }
 

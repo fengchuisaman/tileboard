@@ -288,6 +288,7 @@ mod tests {
             row: 0,
             color: "#123456".into(),
             icon: None,
+            custom_icon: false,
         });
         d.todos.push(TodoItem::new("写文档"));
         d

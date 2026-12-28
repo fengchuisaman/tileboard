@@ -166,6 +166,9 @@ pub struct Tile {
     /// 图标：base64 PNG（自包含，随导入导出迁移）
     #[serde(default)]
     pub icon: Option<String>,
+    /// 是否用户手动选择的图标（true 时启动不再自动替换为 Shell 提取的图标）
+    #[serde(default)]
+    pub custom_icon: bool,
 }
 
 impl Tile {
@@ -186,6 +189,7 @@ impl Tile {
             row: 0,
             color: auto_color(&title),
             icon: None,
+            custom_icon: false,
         }
     }
 
@@ -201,6 +205,7 @@ impl Tile {
             row: 0,
             color: auto_color(&title),
             icon: None,
+            custom_icon: false,
         }
     }
 
@@ -216,6 +221,7 @@ impl Tile {
             row: 0,
             color: auto_color(title),
             icon: None,
+            custom_icon: false,
         }
     }
 
@@ -229,6 +235,7 @@ impl Tile {
             row: 0,
             color: "#0078d7".into(),
             icon: None,
+            custom_icon: false,
         }
     }
 
@@ -242,6 +249,7 @@ impl Tile {
             row: 0,
             color: "#008272".into(),
             icon: None,
+            custom_icon: false,
         }
     }
 

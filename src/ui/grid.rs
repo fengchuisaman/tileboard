@@ -1000,7 +1000,14 @@ impl TileApp {
         }
         let (w, h, pix) = crate::icons::decode_icon_b64(b64)?;
         let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pix);
-        let handle = ctx.load_texture(format!("tb_icon_{key}"), img, egui::TextureOptions::LINEAR);
+        // 开启 mipmap：256px 高清图标缩成 16~50px 小缩略图时更清晰、不闪烁
+        let opts = egui::TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+        };
+        let handle = ctx.load_texture(format!("tb_icon_{key}"), img, opts);
         let id = handle.id();
         self.icon_cache.insert(key, handle);
         Some(id)

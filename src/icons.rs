@@ -41,17 +41,26 @@ pub fn extract_icon_png_b64(path: &str) -> Option<String> {
     encode_png_b64(w, h, buf)
 }
 
-/// 提取图标像素（RGBA）
+/// 提取图标像素（RGBA）。
+/// 优先通过 Shell 的 IShellItemImageFactory 取高清图标（最高 256px，对 .exe / .lnk / .url / 任意文件及 UWP 都有效）；
+/// 取不到或分辨率过低时回退到 SHGetFileInfo 的 HICON（约 32~48px，放大后容易发虚）。
 fn extract_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     if let Some(aumid) = uwp_aumid(path) {
-        if let Some(rgba) = uwp_icon_rgba(&aumid) {
+        let names = [format!("shell:AppsFolder\\{aumid}"), aumid];
+        if let Some(rgba) = shell_image_rgba(&names) {
+            return Some(rgba);
+        }
+        return shell_icon_rgba(path);
+    }
+    if let Some(rgba) = shell_image_rgba(&[path.to_string()]) {
+        if rgba.0.max(rgba.1) >= 64 {
             return Some(rgba);
         }
     }
     shell_icon_rgba(path)
 }
 
-/// 普通程序 / 文件 / 快捷方式：SHGetFileInfo 取 HICON
+/// 普通程序 / 文件 / 快捷方式回退方案：SHGetFileInfo 取 HICON
 fn shell_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         use windows::core::PCWSTR;
@@ -79,8 +88,8 @@ fn shell_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-/// UWP 商店应用图标：通过 `shell:AppsFolder\<AUMID>` 创建 IShellItemImageFactory 取 256px 高清图标
-fn uwp_icon_rgba(aumid: &str) -> Option<(u32, u32, Vec<u8>)> {
+/// 通过 IShellItemImageFactory 取 Shell 高清图标（请求 256px，按图标实际资源返回）
+fn shell_image_rgba(names: &[String]) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::SIZE;
@@ -94,8 +103,8 @@ fn uwp_icon_rgba(aumid: &str) -> Option<(u32, u32, Vec<u8>)> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
         let mut factory: Option<IShellItemImageFactory> = None;
-        for name in [format!("shell:AppsFolder\\{aumid}"), aumid.to_string()] {
-            let w = wide(&name);
+        for name in names {
+            let w = wide(name);
             if let Ok(f) = SHCreateItemFromParsingName::<PCWSTR, Option<&IBindCtx>, IShellItemImageFactory>(
                 PCWSTR(w.as_ptr()),
                 None,
@@ -238,7 +247,7 @@ pub fn encode_png_b64(w: u32, h: u32, rgba: Vec<u8>) -> Option<String> {
 pub fn image_file_to_icon_b64(path: &Path) -> Option<String> {
     let img = image::open(path).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
-    let max = 64u32;
+    let max = 128u32;
     let img = if w > max || h > max {
         image::imageops::resize(&img, max, max, image::imageops::FilterType::Lanczos3)
     } else {
@@ -284,6 +293,104 @@ fn fill_tile(t: &mut crate::model::Tile) {
         }
         _ => {}
     }
+}
+
+/// 快捷方式路径失效（文件被移动 / 改名）时，按同名文件在桌面与开始菜单中找回，
+/// 仅用于重新提取图标（不修改磁贴保存的路径）。
+fn find_shortcut_elsewhere(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let name = p.file_name()?.to_str()?.to_lowercase();
+    let ext = p.extension()?.to_str()?.to_lowercase();
+    if ext != "lnk" && ext != "url" {
+        return None;
+    }
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let up = std::path::PathBuf::from(profile);
+        roots.push(up.join("Desktop"));
+        roots.push(up.join("OneDrive").join("Desktop"));
+    }
+    if let Ok(public) = std::env::var("PUBLIC") {
+        roots.push(std::path::PathBuf::from(public).join("Desktop"));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push(std::path::PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        roots.push(std::path::PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    fn scan(dir: &Path, name: &str, depth: usize) -> Option<std::path::PathBuf> {
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut dirs = Vec::new();
+        for e in rd.flatten() {
+            let fp = e.path();
+            let fname = e.file_name().to_string_lossy().to_lowercase();
+            if fp.is_file() {
+                if fname == name {
+                    return Some(fp);
+                }
+            } else if fp.is_dir() && depth < 4 {
+                dirs.push(fp);
+            }
+        }
+        for d in dirs {
+            if let Some(found) = scan(&d, name, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    for r in roots {
+        if r.is_dir() {
+            if let Some(f) = scan(&r, &name, 0) {
+                return Some(f.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 升级配置里已有的低分辨率图标（旧版用 HICON 提取的 32~48px 图标放大后发虚）：
+/// 对未手动更换过图标（custom_icon=false）且边长不超过 48px 的程序磁贴，重新提取 Shell 高清图标。
+/// 返回升级的图标数量。
+pub fn upgrade_lowres_icons(data: &mut crate::model::AppData) -> usize {
+    fn walk(tiles: &mut [crate::model::Tile]) -> usize {
+        let mut n = 0;
+        for t in tiles {
+            match &mut t.kind {
+                crate::model::TileKind::App { path, .. } => {
+                    if t.custom_icon {
+                        continue;
+                    }
+                    let Some(old) = t.icon.as_deref() else { continue };
+                    let old_dim = decode_icon_b64(old).map(|(w, h, _)| w.max(h)).unwrap_or(0);
+                    if old_dim == 0 || old_dim > 48 {
+                        continue;
+                    }
+                    // 快捷方式被移动过时按同名文件找回原程序，仅用于重提高清图标
+                    let src = if Path::new(path.as_str()).exists() {
+                        path.clone()
+                    } else {
+                        match find_shortcut_elsewhere(path) {
+                            Some(found) => found,
+                            None => continue,
+                        }
+                    };
+                    if let Some(new_icon) = extract_icon_png_b64(&src) {
+                        let new_dim = decode_icon_b64(&new_icon).map(|(w, h, _)| w.max(h)).unwrap_or(0);
+                        if new_dim > old_dim {
+                            t.icon = Some(new_icon);
+                            n += 1;
+                        }
+                    }
+                }
+                crate::model::TileKind::Folder { children } => n += walk(children),
+                _ => {}
+            }
+        }
+        n
+    }
+    walk(&mut data.tiles)
 }
 
 /// 取图标平均色（用于磁贴自动配色），跳过透明与过暗/过亮像素
