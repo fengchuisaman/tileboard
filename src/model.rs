@@ -249,9 +249,27 @@ impl Tile {
         matches!(self.kind, TileKind::Folder { .. })
     }
 
-    /// 是否可以放进文件夹（程序 / 文件 / 快捷方式 / 网址）
+    /// 是否可以放进文件夹（程序 / 文件 / 快捷方式 / 网址 / 其他文件夹）
     pub fn can_be_in_folder(&self) -> bool {
-        matches!(self.kind, TileKind::App { .. } | TileKind::Url { .. })
+        matches!(
+            self.kind,
+            TileKind::App { .. } | TileKind::Url { .. } | TileKind::Folder { .. }
+        )
+    }
+
+    /// 文件夹的子磁贴列表；非文件夹返回 None
+    pub fn children(&self) -> Option<&Vec<Tile>> {
+        match &self.kind {
+            TileKind::Folder { children } => Some(children),
+            _ => None,
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Option<&mut Vec<Tile>> {
+        match &mut self.kind {
+            TileKind::Folder { children } => Some(children),
+            _ => None,
+        }
     }
 
     /// 用于查找/匹配的副标题
@@ -325,6 +343,9 @@ pub struct Settings {
     /// 拖动边框/右下角自由调整后的窗口物理尺寸 [w, h]；None 表示跟随内容自动大小
     #[serde(default)]
     pub window_size: Option<[i32; 2]>,
+    /// 是否置顶（记住到配置，下次启动恢复）
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn default_hotkey() -> String {
@@ -368,6 +389,7 @@ impl Default for Settings {
             window_pos: None,
             window_scale: None,
             window_size: None,
+            pinned: false,
         }
     }
 }
@@ -428,6 +450,88 @@ impl AppData {
     }
     pub fn tile_mut(&mut self, id: &str) -> Option<&mut Tile> {
         self.tiles.iter_mut().find(|t| t.id == id)
+    }
+
+    /// 在整棵磁贴树（含嵌套文件夹）中按 id 查找磁贴
+    pub fn find_any(&self, id: &str) -> Option<&Tile> {
+        fn walk<'a>(tiles: &'a [Tile], id: &str) -> Option<&'a Tile> {
+            for t in tiles {
+                if t.id == id {
+                    return Some(t);
+                }
+                if let Some(ch) = t.children() {
+                    if let Some(found) = walk(ch, id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        walk(&self.tiles, id)
+    }
+
+    pub fn find_any_mut(&mut self, id: &str) -> Option<&mut Tile> {
+        fn walk<'a>(tiles: &'a mut [Tile], id: &str) -> Option<&'a mut Tile> {
+            for t in tiles {
+                if t.id == id {
+                    return Some(t);
+                }
+                if let Some(ch) = t.children_mut() {
+                    if let Some(found) = walk(ch, id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        walk(&mut self.tiles, id)
+    }
+
+    /// 返回某磁贴的直接父文件夹 id；位于主面板时返回 None
+    pub fn parent_of(&self, id: &str) -> Option<String> {
+        fn walk(tiles: &[Tile], id: &str, parent: Option<&str>) -> Option<Option<String>> {
+            for t in tiles {
+                if t.id == id {
+                    return Some(parent.map(|s| s.to_string()));
+                }
+                if let Some(ch) = t.children() {
+                    if let Some(found) = walk(ch, id, Some(t.id.as_str())) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        walk(&self.tiles, id, None).flatten()
+    }
+
+    /// candidate_id 是否位于 ancestor_id 这个文件夹内部（任意层级）
+    pub fn is_inside(&self, candidate_id: &str, ancestor_id: &str) -> bool {
+        let mut cur = self.parent_of(candidate_id);
+        while let Some(pid) = cur {
+            if pid == ancestor_id {
+                return true;
+            }
+            cur = self.parent_of(&pid);
+        }
+        false
+    }
+
+    /// 递归统计所有文件夹（含嵌套）
+    pub fn folder_count(&self) -> usize {
+        fn count(tiles: &[Tile]) -> usize {
+            tiles
+                .iter()
+                .map(|t| {
+                    if let Some(ch) = t.children() {
+                        1 + count(ch)
+                    } else {
+                        0
+                    }
+                })
+                .sum()
+        }
+        count(&self.tiles)
     }
 }
 
@@ -501,6 +605,42 @@ mod tests {
         // 越界值被夹到合法范围
         assert_eq!(serde_json::from_str::<TileSize>("{\"w\":0,\"h\":99}").unwrap(), TileSize { w: 1, h: TileSize::MAX_H });
         assert!(serde_json::from_str::<TileSize>("\"huge\"").is_err());
+    }
+
+    #[test]
+    fn nested_folder_helpers() {
+        let mut d = AppData::default();
+        let mut inner = Tile::new_folder("内层");
+        inner.kind = TileKind::Folder {
+            children: vec![Tile::new_app(r"C://Windows//notepad.exe", "", "记事本".into())],
+        };
+        let mut outer = Tile::new_folder("外层");
+        outer.kind = TileKind::Folder { children: vec![inner] };
+        let inner_id = match &outer.kind {
+            TileKind::Folder { children } => children[0].id.clone(),
+            _ => unreachable!(),
+        };
+        let leaf_id = match &outer.kind {
+            TileKind::Folder { children } => match &children[0].kind {
+                TileKind::Folder { children } => children[0].id.clone(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        let outer_id = outer.id.clone();
+        d.tiles.push(outer);
+
+        assert_eq!(d.parent_of(&outer_id), None);
+        assert_eq!(d.parent_of(&inner_id).as_deref(), Some(outer_id.as_str()));
+        assert_eq!(d.parent_of(&leaf_id).as_deref(), Some(inner_id.as_str()));
+        assert!(d.is_inside(&inner_id, &outer_id));
+        assert!(d.is_inside(&leaf_id, &outer_id));
+        assert!(d.is_inside(&leaf_id, &inner_id));
+        assert!(!d.is_inside(&outer_id, &inner_id));
+        assert_eq!(d.folder_count(), 2);
+        assert_eq!(d.find_any(&leaf_id).map(|t| t.title.as_str()), Some("记事本"));
+        d.find_any_mut(&inner_id).unwrap().title = "改名".into();
+        assert_eq!(d.find_any(&inner_id).unwrap().title, "改名");
     }
 
     #[test]

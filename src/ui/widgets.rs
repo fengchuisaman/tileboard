@@ -107,7 +107,7 @@ pub fn icon_btn(ui: &mut Ui, pal: &super::Palette, label: &str, tooltip: &str, a
     }
 }
 
-/// 绘制图钉图标（用于临时置顶按钮）
+/// 绘制图钉图标（用于置顶按钮）
 /// - 未置顶：横置图钉（针尖朝左、钉帽在右）
 /// - 已置顶：竖立图钉（钉帽在上、针尖朝下）
 pub fn paint_pin(p: &Painter, c: Pos2, fg: Color32, pinned: bool) {

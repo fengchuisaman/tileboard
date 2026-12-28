@@ -28,6 +28,7 @@ pub enum TileCtxAction {
 #[derive(Clone, Copy, PartialEq)]
 enum BgAction {
     AddFiles,
+    AddUwp,
     NewUrl,
     NewFolder,
     NewClock,
@@ -112,6 +113,10 @@ impl TileApp {
         bg_resp.context_menu(|ui| {
             if ui.button("添加程序 / 文件…").clicked() {
                 bg_act = Some(BgAction::AddFiles);
+                ui.close_menu();
+            }
+            if ui.button("添加商店应用（UWP）…").clicked() {
+                bg_act = Some(BgAction::AddUwp);
                 ui.close_menu();
             }
             if ui.button("新建网址磁贴…").clicked() {
@@ -528,6 +533,7 @@ impl TileApp {
     fn handle_bg_action(&mut self, act: BgAction, ctx: &egui::Context) {
         match act {
             BgAction::AddFiles => self.add_files_dialog(ctx),
+            BgAction::AddUwp => self.open_uwp_picker(ctx),
             BgAction::NewUrl => {
                 self.url_dialog = Some(UrlDialog {
                     title: String::new(),
@@ -661,9 +667,9 @@ impl TileApp {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let pin_tip = if pinned_now {
-                    "已临时置顶：保持最上层，失焦也不会收起；点击取消（不写入配置，重启后恢复）"
+                    "已置顶：保持最上层，失焦也不会收起；点击取消（已记住，下次启动保持）"
                 } else {
-                    "临时置顶：让面板始终显示在其他窗口之上（失焦不收起）"
+                    "置顶：让面板始终显示在其他窗口之上（失焦不收起，会记住到配置）"
                 };
                 if pin_button(ui, pal, pinned_now).on_hover_text(pin_tip).clicked() {
                     pin_clicked = true;
@@ -675,6 +681,10 @@ impl TileApp {
                 ui.menu_button(RichText::new("＋ 添加").size(13.0), |ui| {
                     if ui.button("添加程序 / 文件…").clicked() {
                         act = Some(BgAction::AddFiles);
+                        ui.close_menu();
+                    }
+                    if ui.button("添加商店应用（UWP）…").clicked() {
+                        act = Some(BgAction::AddUwp);
                         ui.close_menu();
                     }
                     if ui.button("新建网址磁贴…").clicked() {
@@ -707,18 +717,17 @@ impl TileApp {
     fn draw_search(&mut self, ui: &mut Ui, pal: &Palette, ctx: &egui::Context, geo: &Geo) {
         let q = self.search.trim().to_lowercase();
         let mut results: Vec<(Option<String>, Tile)> = Vec::new();
-        for t in &self.data.tiles {
-            if t.title.to_lowercase().contains(&q) || t.subtitle().to_lowercase().contains(&q) {
-                results.push((None, t.clone()));
-            }
-            if let TileKind::Folder { children } = &t.kind {
-                for c in children {
-                    if c.title.to_lowercase().contains(&q) || c.subtitle().to_lowercase().contains(&q) {
-                        results.push((Some(t.id.clone()), c.clone()));
-                    }
+        fn collect(tiles: &[Tile], q: &str, parent: Option<&str>, out: &mut Vec<(Option<String>, Tile)>) {
+            for t in tiles {
+                if t.title.to_lowercase().contains(q) || t.subtitle().to_lowercase().contains(q) {
+                    out.push((parent.map(|s| s.to_string()), t.clone()));
+                }
+                if let Some(ch) = t.children() {
+                    collect(ch, q, Some(t.id.as_str()), out);
                 }
             }
         }
+        collect(&self.data.tiles, &q, None, &mut results);
         let (down, up, enter) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowDown),
@@ -1202,6 +1211,8 @@ impl TileApp {
                         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
+                } else if c.is_folder() {
+                    paint_folder_glyph(painter, cr.shrink(mini * 0.18), fg);
                 } else {
                     paint_letter(painter, cr.shrink(mini * 0.14), &c.title, fg);
                 }
@@ -1444,13 +1455,11 @@ pub fn build_tile_menu(
     }
     match &tile.kind {
         TileKind::Folder { .. } => {
-            if container.is_none() {
-                ui.separator();
-                if ui.button("解散文件夹").clicked() {
-                    acts.push(TileCtxAction::DissolveFolder(tile.id.clone()));
-                    #[allow(deprecated)]
-                    ui.close_menu();
-                }
+            ui.separator();
+            if ui.button("解散文件夹").clicked() {
+                acts.push(TileCtxAction::DissolveFolder(tile.id.clone()));
+                #[allow(deprecated)]
+                ui.close_menu();
             }
         }
         TileKind::Todo => {

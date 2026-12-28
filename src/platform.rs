@@ -555,7 +555,7 @@ use std::sync::atomic::AtomicIsize;
 /// 显示面板前的前台窗口，用于隐藏时归还焦点
 static PREV_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 
-/// 临时置顶状态（仅本次运行有效，不写入配置）
+/// 置顶状态（从配置读取，运行时由平台层同步）
 static PINNED: AtomicBool = AtomicBool::new(false);
 
 /// 最近一次「屏幕内可见」的窗口物理矩形 (x, y, w, h)；隐藏到屏幕外后用它把窗口搬回
@@ -573,7 +573,7 @@ pub fn is_pinned() -> bool {
     PINNED.load(Ordering::SeqCst)
 }
 
-/// 临时固定/取消窗口置顶
+/// 置顶/取消窗口置顶
 pub fn set_pinned(on: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -595,7 +595,7 @@ pub fn set_pinned(on: bool) {
     }
 }
 
-/// 若当前处于临时置顶但窗口丢失了置顶样式，则重新置顶（不抢焦点、不改位置尺寸）
+/// 若当前处于置顶状态但窗口丢失了置顶样式，则重新置顶（不抢焦点、不改位置尺寸）
 pub fn ensure_pinned() {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
@@ -806,6 +806,15 @@ pub fn shell_open(target: &str, args: &str) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    // UWP / 商店应用：通过 explorer 激活 shell:AppsFolder\<AUMID>（ShellExecute 对 AppsFolder 支持不稳定）
+    if let Some(aumid) = crate::icons::uwp_aumid(target) {
+        let spec = format!("shell:AppsFolder\\{aumid}");
+        return std::process::Command::new("explorer")
+            .arg(&spec)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("启动商店应用失败: {e}"));
+    }
     let verb = wide("open");
     let file = wide(target);
     let params = wide(args);
@@ -832,6 +841,13 @@ pub fn shell_open(target: &str, args: &str) -> Result<(), String> {
 }
 
 pub fn open_file_location(path: &str) -> Result<(), String> {
+    if crate::icons::uwp_aumid(path).is_some() {
+        return std::process::Command::new("explorer")
+            .arg("shell:AppsFolder")
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开应用列表: {e}"));
+    }
     let p = std::path::Path::new(path);
     let res = if p.is_dir() {
         std::process::Command::new("explorer").arg(path).spawn()
@@ -841,6 +857,47 @@ pub fn open_file_location(path: &str) -> Result<(), String> {
             .spawn()
     };
     res.map(|_| ()).map_err(|e| format!("无法打开资源管理器: {e}"))
+}
+
+/// 列出开始菜单里的 UWP / 商店应用（名称, AUMID），通过系统自带 Get-StartApps 获取
+pub fn list_uwp_apps() -> Result<Vec<(String, String)>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法调用 PowerShell: {e}"))?;
+    if !out.status.success() {
+        return Err("读取开始菜单应用列表失败".into());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let text = text.trim().trim_start_matches('\u{feff}');
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("解析应用列表失败: {e}"))?;
+    let items: Vec<&serde_json::Value> = match &v {
+        serde_json::Value::Array(a) => a.iter().collect(),
+        serde_json::Value::Object(_) => vec![&v],
+        _ => Vec::new(),
+    };
+    let mut apps: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for it in items {
+        let name = it.get("Name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let app_id = it.get("AppID").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() || app_id.is_empty() {
+            continue;
+        }
+        // UWP AUMID 形如 PackageFamilyName!AppId；普通 Win32 路径不含 '!'
+        if !app_id.contains('!') || app_id.contains('\\') || app_id.contains('/') {
+            continue;
+        }
+        if seen.insert(app_id.clone()) {
+            apps.push((name, app_id));
+        }
+    }
+    apps.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    Ok(apps)
 }
 
 /// 用于前端判断 URL 是否带协议

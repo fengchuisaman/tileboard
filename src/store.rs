@@ -175,13 +175,16 @@ pub fn merge_data(base: &mut AppData, imported: &mut AppData) -> (usize, usize) 
     use crate::layout;
     use crate::model::TileKind;
     let mut added_tiles = 0usize;
-    for mut t in imported.tiles.drain(..) {
+    fn reassign_ids(t: &mut crate::model::Tile) {
         t.id = crate::model::Tile::new_id();
         if let TileKind::Folder { children } = &mut t.kind {
             for c in children.iter_mut() {
-                c.id = crate::model::Tile::new_id();
+                reassign_ids(c);
             }
         }
+    }
+    for mut t in imported.tiles.drain(..) {
+        reassign_ids(&mut t);
         base.tiles.push(t);
         added_tiles += 1;
     }
@@ -363,6 +366,45 @@ mod tests {
         let (d2, custom2) = resolve_data_dir(&Bootstrap::default());
         assert!(!custom2);
         assert!(d2.ends_with("Data"));
+    }
+
+    #[test]
+    fn nested_folder_roundtrip_and_unique_ids() {
+        let mut d = AppData::default();
+        let mut inner = Tile::new_folder("内层");
+        inner.kind = TileKind::Folder {
+            children: vec![Tile::new_url("https://example.com", "示例".into())],
+        };
+        let mut outer = Tile::new_folder("外层");
+        outer.kind = TileKind::Folder { children: vec![inner] };
+        d.tiles.push(outer);
+
+        let dir = tmp_dir("nested");
+        save_data(&dir, &d).unwrap();
+        let (loaded, _) = load_data(&dir);
+        let outer = &loaded.tiles[0];
+        let inner = &outer.children().unwrap()[0];
+        assert!(inner.is_folder());
+        assert_eq!(inner.children().unwrap().len(), 1);
+        assert_eq!(inner.children().unwrap()[0].title, "示例");
+
+        let mut base = AppData::default();
+        let mut imported = loaded.clone();
+        merge_data(&mut base, &mut imported);
+        let mut ids = std::collections::HashSet::new();
+        fn collect(t: &Tile, ids: &mut std::collections::HashSet<String>) {
+            assert!(ids.insert(t.id.clone()), "嵌套磁贴 id 应唯一");
+            if let Some(ch) = t.children() {
+                for c in ch {
+                    collect(c, ids);
+                }
+            }
+        }
+        for t in &base.tiles {
+            collect(t, &mut ids);
+        }
+        assert_eq!(ids.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3,3 +3,5 @@
 /dist/TileBoard/TileBoard.exe
 /dist/TileBoard-portable.zip
 *.log
+
+/devtest/

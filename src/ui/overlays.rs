@@ -3,7 +3,7 @@
 use crate::app::*;
 use crate::model::*;
 use crate::platform;
-use crate::ui::grid::{build_tile_menu, paint_letter, TileCtxAction};
+use crate::ui::grid::{build_tile_menu, paint_folder_glyph, paint_letter, TileCtxAction};
 use crate::ui::widgets::*;
 use crate::ui::Palette;
 use eframe::egui::{
@@ -36,7 +36,8 @@ pub fn draw(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
         || app.todo_open
         || app.rename_dialog.is_some()
         || app.url_dialog.is_some()
-        || app.pending_import.is_some();
+        || app.pending_import.is_some()
+        || app.uwp_picker.is_some();
 
     let mut dim_clicked = false;
     if modal {
@@ -57,7 +58,11 @@ pub fn draw(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
     if dim_clicked {
         if app.open_folder.is_some() {
             app.open_folder = None;
+            app.folder_back.clear();
             app.drag = None;
+        } else if app.uwp_picker.is_some() {
+            app.uwp_picker = None;
+            app.uwp_rx = None;
         } else if app.todo_open {
             app.todo_open = false;
             app.todo_drag = None;
@@ -79,6 +84,9 @@ pub fn draw(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
     if app.pending_import.is_some() {
         draw_import_dialog(app, ctx, pal);
     }
+    if app.uwp_picker.is_some() {
+        draw_uwp_dialog(app, ctx, pal);
+    }
     draw_toast(app, ctx, pal);
 }
 
@@ -87,6 +95,7 @@ pub fn draw(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
 enum FolderAct {
     Close,
     AddFiles,
+    AddSubfolder,
     Rename,
     Dissolve,
     OpenChild(String),
@@ -96,8 +105,9 @@ const MINI: f32 = 84.0;
 const MGAP: f32 = 8.0;
 
 fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: String) {
-    let Some(folder) = app.data.tiles.iter().find(|t| t.id == fid).cloned() else {
+    let Some(folder) = app.data.find_any(&fid).cloned() else {
         app.open_folder = None;
+        app.folder_back.clear();
         return;
     };
     let children: Vec<Tile> = match &folder.kind {
@@ -133,7 +143,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     acts.push(FolderAct::Close);
                 }
                 let title_font = FontId::proportional(15.0);
-                let max_t = (inner_w - 240.0).max(80.0);
+                let max_t = (inner_w - 320.0).max(70.0);
                 ui.label(
                     RichText::new(fit_text(ui.painter(), &folder.title, &title_font, max_t))
                         .size(15.0)
@@ -144,6 +154,9 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     if pill_button(ui, pal, "＋ 添加", true, false).clicked() {
                         acts.push(FolderAct::AddFiles);
                     }
+                    if pill_button(ui, pal, "＋ 子文件夹", false, false).clicked() {
+                        acts.push(FolderAct::AddSubfolder);
+                    }
                     if pill_button(ui, pal, "重命名", false, false).clicked() {
                         acts.push(FolderAct::Rename);
                     }
@@ -151,7 +164,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new("点击打开 · 拖动可排序，拖出窗口可移回主面板 · 右键更多操作")
+                RichText::new("点击打开（文件夹可继续进入下一层）· 拖动可排序，拖到文件夹上可嵌套，拖出窗口移回主面板 · 右键更多操作")
                     .size(11.0)
                     .color(pal.dim),
             );
@@ -182,6 +195,10 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                             acts.push(FolderAct::AddFiles);
                             ui.close_menu();
                         }
+                        if ui.button("新建子文件夹").clicked() {
+                            acts.push(FolderAct::AddSubfolder);
+                            ui.close_menu();
+                        }
                         if ui.button("重命名文件夹").clicked() {
                             acts.push(FolderAct::Rename);
                             ui.close_menu();
@@ -197,7 +214,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                         ui.painter().text(
                             grid_rect.center(),
                             Align2::CENTER_CENTER,
-                            "文件夹为空\n点击右上角「＋ 添加」，或把主面板的磁贴拖进来",
+                            "文件夹为空\n点击右上角「＋ 添加」或「＋ 子文件夹」，也可以把其他磁贴拖进来",
                             FontId::proportional(12.0),
                             pal.dim,
                         );
@@ -233,6 +250,20 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                             paint_mini(ui.painter(), pal, child, crect, tex, bg, 8);
                             if resp.hovered() {
                                 ui.painter().rect_stroke(crect, CornerRadius::same(8), Stroke::new(1.5_f32, with_alpha(Color32::WHITE, 70)), StrokeKind::Inside);
+                            }
+                            // 拖拽子磁贴悬停在文件夹子项上：高亮提示可嵌套放入
+                            let drop_target = app
+                                .drag
+                                .as_ref()
+                                .filter(|d| matches!(&d.source, DragSource::Folder(f) if *f == fid))
+                                .and_then(|d| d.hover_folder.clone());
+                            if drop_target.as_deref() == Some(child.id.as_str()) {
+                                ui.painter().rect_stroke(
+                                    crect.expand(2.0),
+                                    CornerRadius::same(10),
+                                    Stroke::new(2.2_f32, pal.accent),
+                                    StrokeKind::Outside,
+                                );
                             }
                             if resp.drag_started() {
                                 let pointer = ctx
@@ -283,15 +314,38 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                 let mut d2 = d.clone();
                 d2.tile_rect = Rect::from_min_size(p - d2.grab, d2.tile_rect.size());
                 d2.hover_outside_folder = !inside_win;
-                app.drag = Some(d2.clone());
+                d2.hover_folder = None;
+                let dragged_ok = app
+                    .data
+                    .find_any(&d2.id)
+                    .map(|t| t.can_be_in_folder())
+                    .unwrap_or(false);
                 if down {
                     if inside_win {
                         if let Some((grid_rect, cols_f)) = grid_geom {
-                            if let TileKind::Folder { children: ch } =
-                                &app.data.tiles.iter().find(|t| t.id == fid).map(|t| t.kind.clone()).unwrap_or(TileKind::Clock)
-                            {
+                            if let Some(ch) = app.data.find_any(&fid).and_then(|t| t.children()).cloned() {
                                 let n = ch.len();
-                                if n > 0 {
+                                // 悬停在某个子文件夹上 → 准备嵌套放入（不能放进自己或自己的子孙）
+                                let mut hover_into: Option<String> = None;
+                                if dragged_ok {
+                                    for (i, c) in ch.iter().enumerate() {
+                                        if c.id == d2.id || !c.is_folder() {
+                                            continue;
+                                        }
+                                        let col_f = (i % cols_f) as f32;
+                                        let row_f = (i / cols_f) as f32;
+                                        let cr = Rect::from_min_size(
+                                            pos2(grid_rect.left() + col_f * (MINI + MGAP), grid_rect.top() + row_f * (MINI + MGAP)),
+                                            vec2(MINI, MINI),
+                                        );
+                                        if cr.contains(p) && !app.data.is_inside(&c.id, &d2.id) {
+                                            hover_into = Some(c.id.clone());
+                                            break;
+                                        }
+                                    }
+                                }
+                                d2.hover_folder = hover_into;
+                                if d2.hover_folder.is_none() && n > 0 {
                                     let col_f = ((p.x - grid_rect.left()) / (MINI + MGAP)).floor().max(0.0) as usize;
                                     let row_f = ((p.y - grid_rect.top()) / (MINI + MGAP)).floor().max(0.0) as usize;
                                     let target = (col_f + row_f * cols_f).min(n - 1);
@@ -304,6 +358,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                             }
                         }
                     }
+                    app.drag = Some(d2.clone());
                     ctx.request_repaint();
                 } else {
                     app.drag = None;
@@ -315,6 +370,9 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                             None
                         };
                         app.move_child_to_main(ctx, &fid, &d2.id, at);
+                    } else if let Some(target_fid) = d.hover_folder.clone() {
+                        // 松手帧不再重新计算悬停，沿用上一帧记录的目标文件夹
+                        app.move_tile_to_folder(ctx, &d2.id, &target_fid);
                     }
                 }
                 if let Some(child) = children.iter().find(|c| c.id == d.id) {
@@ -332,10 +390,20 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
         let tex = child.icon.as_deref().and_then(|b| app.icon_tex(ctx, b));
         let bg = mixc(tile_bg(&child), Color32::WHITE, 0.10);
         paint_mini(&painter, pal, &child, rect, tex, bg, 8);
-        if outside {
+        let hover_into = app
+            .drag
+            .as_ref()
+            .and_then(|d| d.hover_folder.as_ref())
+            .and_then(|tid| app.data.find_any(tid))
+            .map(|t| t.title.clone());
+        let msg_owned = if outside {
+            Some("松开：移回主面板".to_string())
+        } else {
+            hover_into.map(|n| format!("松开：移入文件夹「{n}」"))
+        };
+        if let Some(msg) = msg_owned {
             let font = FontId::proportional(12.0);
-            let msg = "松开：移回主面板";
-            let w = text_width(&painter, msg, &font) + 20.0;
+            let w = text_width(&painter, &msg, &font) + 20.0;
             let br = Rect::from_center_size(pos2(rect.center().x, rect.bottom() + 16.0), vec2(w, 24.0));
             painter.rect_filled(br, CornerRadius::same(12), with_alpha(pal.accent, 235));
             painter.text(br.center(), Align2::CENTER_CENTER, msg, font, pal.accent_text);
@@ -345,13 +413,22 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
     for a in acts {
         match a {
             FolderAct::Close => {
-                app.open_folder = None;
+                // 「← 返回」：有上级则回到上一级文件夹，否则关闭浮层
                 app.drag = None;
+                if let Some(prev) = app.folder_back.pop() {
+                    app.open_folder = Some(prev);
+                } else {
+                    app.open_folder = None;
+                }
             }
             FolderAct::AddFiles => app.add_files_to_folder(ctx, &fid),
+            FolderAct::AddSubfolder => {
+                app.add_subfolder_tile(ctx, &fid);
+            }
             FolderAct::Rename => {
+                let parent = app.data.parent_of(&fid);
                 app.rename_dialog = Some(RenameDialog {
-                    container: None,
+                    container: parent,
                     tile_id: fid.clone(),
                     buffer: folder.title.clone(),
                     focus: true,
@@ -380,6 +457,8 @@ fn paint_mini(painter: &egui::Painter, _pal: &Palette, tile: &Tile, rect: Rect, 
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+    } else if tile.is_folder() {
+        paint_folder_glyph(painter, irect.shrink(3.0), fg);
     } else {
         paint_letter(painter, irect, &tile.title, fg);
     }
@@ -810,6 +889,192 @@ fn draw_import_dialog(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
             pp.include_settings = include && mode == ImportMode::Overwrite;
         }
         app.apply_import(ctx);
+    }
+}
+
+/* ============================ 添加商店应用（UWP）对话框 ============================ */
+
+fn draw_uwp_dialog(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
+    // 接收后台线程读取的开始菜单应用列表
+    if let Some(rx) = app.uwp_rx.take() {
+        match rx.try_recv() {
+            Ok(Ok(list)) => {
+                if let Some(p) = app.uwp_picker.as_mut() {
+                    p.apps = list
+                        .into_iter()
+                        .map(|(name, app_id)| UwpApp { name, app_id })
+                        .collect();
+                    p.loading = false;
+                }
+            }
+            Ok(Err(e)) => {
+                if let Some(p) = app.uwp_picker.as_mut() {
+                    p.loading = false;
+                    p.error = Some(e);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                app.uwp_rx = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(p) = app.uwp_picker.as_mut() {
+                    p.loading = false;
+                    p.error = Some("读取应用列表被中断，请点击刷新重试".into());
+                }
+            }
+        }
+    }
+
+    let mut close = false;
+    let mut retry = false;
+    let mut pick: Option<(String, String)> = None;
+    {
+        let Some(p) = app.uwp_picker.as_mut() else { return };
+        let content = ctx.screen_rect();
+        let win_w = (content.width() - 24.0).clamp(280.0, 420.0);
+        let win_h = (content.height() - 48.0).clamp(200.0, 460.0);
+        let body_w = win_w - 32.0;
+        let body_h = win_h - 32.0;
+        let list_h = (content.height() - 250.0).clamp(90.0, 260.0);
+
+        egui::Window::new("tb_uwp_win")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(win_w)
+            .max_width(win_w)
+            .frame(dialog_frame(pal))
+            .show(ctx, |ui| {
+                fit_dialog_body(ui, body_w, body_h, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("添加商店应用（UWP）").size(14.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if pill_button(ui, pal, "刷新", false, false).clicked() {
+                                retry = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("读取开始菜单中已安装的商店应用，点击即可添加；图标自动通过 AppsFolder 提取高清图标")
+                            .size(11.0)
+                            .color(pal.dim),
+                    );
+                    ui.add_space(6.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut p.query)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("搜索应用名称…")
+                            .font(FontId::proportional(13.0)),
+                    );
+                    if p.focus {
+                        resp.request_focus();
+                        p.focus = false;
+                    }
+                    ui.add_space(6.0);
+                    if p.loading {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("正在读取应用列表…").size(12.0).color(pal.dim));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                    } else if let Some(err) = &p.error {
+                        ui.label(RichText::new(err).size(12.0).color(pal.danger));
+                    } else {
+                        let q = p.query.trim().to_lowercase();
+                        let matched: Vec<UwpApp> = p
+                            .apps
+                            .iter()
+                            .filter(|a| {
+                                q.is_empty()
+                                    || a.name.to_lowercase().contains(&q)
+                                    || a.app_id.to_lowercase().contains(&q)
+                            })
+                            .cloned()
+                            .collect();
+                        let info = if q.is_empty() {
+                            format!("共 {} 个应用", matched.len())
+                        } else {
+                            format!("匹配 {} 个（共 {} 个）", matched.len(), p.apps.len())
+                        };
+                        ui.label(RichText::new(info).size(11.0).color(pal.dim));
+                        ui.add_space(2.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(list_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if matched.is_empty() {
+                                    ui.add_space(12.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(RichText::new("没有匹配的商店应用").size(12.0).color(pal.dim));
+                                    });
+                                }
+                                for a in &matched {
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(rect, CornerRadius::same(7), pal.hover);
+                                    }
+                                    let nf = FontId::proportional(13.0);
+                                    ui.painter().text(
+                                        pos2(rect.left() + 8.0, rect.center().y - 7.0),
+                                        Align2::LEFT_CENTER,
+                                        fit_text(ui.painter(), &a.name, &nf, rect.width() - 16.0),
+                                        nf,
+                                        pal.text,
+                                    );
+                                    let af = FontId::proportional(10.0);
+                                    ui.painter().text(
+                                        pos2(rect.left() + 8.0, rect.center().y + 8.0),
+                                        Align2::LEFT_CENTER,
+                                        fit_text(ui.painter(), &a.app_id, &af, rect.width() - 16.0),
+                                        af,
+                                        pal.dim,
+                                    );
+                                    if resp.clicked() {
+                                        pick = Some((a.name.clone(), a.app_id.clone()));
+                                    }
+                                }
+                            });
+                    }
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 30.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if pill_button(ui, pal, "取消", false, false).clicked() {
+                                close = true;
+                            }
+                        },
+                    );
+                });
+            });
+    }
+
+    if retry {
+        let query = app.uwp_picker.as_ref().map(|p| p.query.clone()).unwrap_or_default();
+        app.uwp_picker = Some(UwpPicker {
+            apps: Vec::new(),
+            loading: true,
+            error: None,
+            query,
+            focus: false,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(platform::list_uwp_apps());
+        });
+        app.uwp_rx = Some(rx);
+    }
+    if close {
+        app.uwp_picker = None;
+        app.uwp_rx = None;
+    }
+    if let Some((name, app_id)) = pick {
+        app.uwp_picker = None;
+        app.uwp_rx = None;
+        app.add_uwp_tile(&name, &app_id);
+        app.toast(&format!("已添加商店应用「{name}」"));
     }
 }
 

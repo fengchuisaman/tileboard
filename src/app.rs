@@ -140,6 +140,21 @@ pub struct UrlDialog {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct UwpApp {
+    pub name: String,
+    pub app_id: String,
+}
+
+/// 添加商店应用（UWP）选择框
+pub struct UwpPicker {
+    pub apps: Vec<UwpApp>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub query: String,
+    pub focus: bool,
+}
+
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum ImportMode {
     Overwrite,
@@ -178,6 +193,12 @@ pub struct TileApp {
     pub drag: Option<DragState>,
     pub resizing: Option<ResizeState>,
     pub open_folder: Option<String>,
+    /// 嵌套文件夹的「返回」栈：进入子文件夹时把上级文件夹 id 压栈
+    pub folder_back: Vec<String>,
+    /// 商店应用（UWP）选择框
+    pub uwp_picker: Option<UwpPicker>,
+    /// 后台读取开始菜单 UWP 应用列表的接收端
+    pub uwp_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>>,
     pub todo_open: bool,
     pub todo_input: String,
     pub todo_focus: bool,
@@ -205,7 +226,7 @@ pub struct TileApp {
     pub last_applied_rect: Option<(i32, i32, i32, i32)>,
     /// 当前已应用的面板缩放（与 egui zoom factor 一致）
     pub ui_zoom: f32,
-    /// 是否临时置顶（仅本次运行有效）
+    /// 是否置顶（写入配置，下次启动恢复）
     pub temp_pinned: bool,
     /// 置顶状态兜底校验时间（保证保持最上层）
     pub pin_check_at: f64,
@@ -290,6 +311,8 @@ impl TileApp {
         // 正常双击启动始终显示面板（即使已有配置）；只有显式 --hidden（开机自启）才隐藏到托盘
         let show_initial = !args.force_hidden;
 
+        let pinned = data.settings.pinned;
+        platform::set_pinned(pinned);
         let mut app = TileApp {
             data,
             data_dir: dir,
@@ -306,6 +329,9 @@ impl TileApp {
             drag: None,
             resizing: None,
             open_folder: None,
+            folder_back: Vec::new(),
+            uwp_picker: None,
+            uwp_rx: None,
             todo_open: false,
             todo_input: String::new(),
             todo_focus: false,
@@ -330,7 +356,7 @@ impl TileApp {
             last_window_pos: None,
             last_applied_rect: None,
             ui_zoom: 1.0,
-            temp_pinned: false,
+            temp_pinned: pinned,
             pin_check_at: 0.0,
             win_resize: None,
             file_drag_active: false,
@@ -510,6 +536,7 @@ impl TileApp {
             || self.rename_dialog.is_some()
             || self.url_dialog.is_some()
             || self.pending_import.is_some()
+            || self.uwp_picker.is_some()
     }
 
     pub fn desired_window_size(&self) -> (f32, f32) {
@@ -562,6 +589,9 @@ impl TileApp {
         self.win_resize = None;
         self.merge_fx = None;
         self.open_folder = None;
+        self.folder_back.clear();
+        self.uwp_picker = None;
+        self.uwp_rx = None;
         self.todo_open = false;
         self.todo_drag = None;
         self.rename_dialog = None;
@@ -616,8 +646,13 @@ impl TileApp {
 
     pub fn undo(&mut self, ctx: &egui::Context) {
         if let Some((label, snap)) = self.undo_stack.pop() {
+            // 置顶属于全局设置，撤销磁贴操作时保持当前置顶状态不被快照覆盖
+            let keep_pin = self.temp_pinned;
             self.data = snap;
+            self.data.settings.pinned = keep_pin;
             layout::normalize_tiles(&mut self.data.tiles, self.data.settings.columns);
+            self.temp_pinned = keep_pin;
+            platform::set_pinned(keep_pin);
             self.save_now();
             self.toast(&format!("已撤销：{label}"));
             ctx.request_repaint();
@@ -628,28 +663,33 @@ impl TileApp {
 
     /* ============================ 磁贴操作 ============================ */
 
+    /// 在指定容器（父文件夹 id；None=主面板）下查找直接子磁贴，支持任意层级嵌套
     pub fn find_tile_mut<'a>(data: &'a mut AppData, container: Option<&str>, id: &str) -> Option<&'a mut Tile> {
         if let Some(fid) = container {
-            let f = data.tiles.iter_mut().find(|t| t.id == fid)?;
-            if let TileKind::Folder { children } = &mut f.kind {
-                return children.iter_mut().find(|c| c.id == id);
-            }
-            None
-        } else {
-            data.tiles.iter_mut().find(|t| t.id == id)
+            let f = data.find_any_mut(fid)?;
+            return f.children_mut()?.iter_mut().find(|c| c.id == id);
         }
+        data.tiles.iter_mut().find(|t| t.id == id)
     }
 
     pub fn find_tile<'a>(data: &'a AppData, container: Option<&str>, id: &str) -> Option<&'a Tile> {
         if let Some(fid) = container {
-            let f = data.tiles.iter().find(|t| t.id == fid)?;
-            if let TileKind::Folder { children } = &f.kind {
-                return children.iter().find(|c| c.id == id);
-            }
-            None
-        } else {
-            data.tiles.iter().find(|t| t.id == id)
+            let f = data.find_any(fid)?;
+            return f.children()?.iter().find(|c| c.id == id);
         }
+        data.tiles.iter().find(|t| t.id == id)
+    }
+
+    /// 把磁贴从它当前所在位置（主面板或任意层级的父文件夹）摘除并返回
+    pub fn detach_tile(&mut self, id: &str) -> Option<Tile> {
+        if let Some(pos) = self.data.tiles.iter().position(|t| t.id == id) {
+            return Some(self.data.tiles.remove(pos));
+        }
+        let pid = self.data.parent_of(id)?;
+        let parent = self.data.find_any_mut(&pid)?;
+        let ch = parent.children_mut()?;
+        let pos = ch.iter().position(|c| c.id == id)?;
+        Some(ch.remove(pos))
     }
 
     pub fn add_tile(&mut self, mut tile: Tile, at: Option<(u32, u32)>) -> String {
@@ -704,12 +744,7 @@ impl TileApp {
     }
 
     pub fn add_folder_tile(&mut self) -> String {
-        let existing = self
-            .data
-            .tiles
-            .iter()
-            .filter(|t| t.is_folder())
-            .count();
+        let existing = self.data.folder_count();
         let name = if existing == 0 {
             "新建文件夹".to_string()
         } else {
@@ -724,6 +759,32 @@ impl TileApp {
             focus: true,
         });
         id
+    }
+
+    /// 在当前文件夹里新建子文件夹（嵌套），并弹出重命名
+    pub fn add_subfolder_tile(&mut self, ctx: &egui::Context, parent_id: &str) -> Option<String> {
+        let existing = self.data.folder_count();
+        let name = if existing == 0 {
+            "新建文件夹".to_string()
+        } else {
+            format!("新建文件夹 {}", existing + 1)
+        };
+        let mut tile = Tile::new_folder(&name);
+        tile.size = TileSize::SMALL;
+        let id = tile.id.clone();
+        self.push_undo("新建子文件夹");
+        let Some(p) = self.data.find_any_mut(parent_id) else { return None };
+        let Some(ch) = p.children_mut() else { return None };
+        ch.push(tile);
+        self.rename_dialog = Some(RenameDialog {
+            container: Some(parent_id.to_string()),
+            tile_id: id.clone(),
+            buffer: name,
+            focus: true,
+        });
+        self.mark_dirty();
+        ctx.request_repaint();
+        Some(id)
     }
 
     pub fn add_clock_tile(&mut self) -> String {
@@ -751,9 +812,17 @@ impl TileApp {
                 Err(e) => self.toast(&format!("打开网址失败: {e}")),
             },
             TileKind::Folder { .. } => {
-                if container.is_none() {
-                    self.open_folder = Some(tile.id.clone());
+                // 主面板 / 搜索打开文件夹：清空返回栈；浮层内点击子文件夹：把当前文件夹压栈
+                if let Some(pid) = container {
+                    if self.open_folder.is_some() {
+                        self.folder_back.push(pid.to_string());
+                    } else {
+                        self.folder_back.clear();
+                    }
+                } else {
+                    self.folder_back.clear();
                 }
+                self.open_folder = Some(tile.id.clone());
             }
             TileKind::Clock => {}
             TileKind::Todo => {
@@ -767,15 +836,10 @@ impl TileApp {
         let label = Self::find_tile(&self.data, container, id)
             .map(|t| t.title.clone())
             .unwrap_or_default();
+        let was_top = self.data.tiles.iter().any(|t| t.id == id);
         self.push_undo("取消固定");
-        if let Some(fid) = container {
-            if let Some(f) = self.data.tiles.iter_mut().find(|t| t.id == fid) {
-                if let TileKind::Folder { children } = &mut f.kind {
-                    children.retain(|c| c.id != id);
-                }
-            }
-        } else {
-            self.data.tiles.retain(|t| t.id != id);
+        let _ = self.detach_tile(id);
+        if was_top {
             layout::normalize_tiles(&mut self.data.tiles, self.data.settings.columns);
         }
         self.mark_dirty();
@@ -876,35 +940,41 @@ impl TileApp {
         if tile_id == folder_id {
             return;
         }
-        let tile = match self.data.tiles.iter().find(|t| t.id == tile_id) {
-            Some(t) => t.clone(),
-            None => return,
-        };
-        match &tile.kind {
-            TileKind::App { .. } | TileKind::Url { .. } => {}
-            _ => {
-                self.toast("只有程序 / 文件 / 网址磁贴可以放入文件夹");
-                return;
-            }
+        // 防止把文件夹放进它自己或它的子文件夹里
+        if self.data.is_inside(folder_id, tile_id) {
+            self.toast("不能把文件夹放进它自己里面");
+            return;
         }
-        let folder_name = self
+        let Some(tile) = self.data.find_any(tile_id).cloned() else { return };
+        if !tile.can_be_in_folder() {
+            self.toast("只有程序 / 文件 / 网址 / 文件夹磁贴可以放入文件夹");
+            return;
+        }
+        let Some(folder_name) = self
             .data
-            .tiles
-            .iter()
-            .find(|t| t.id == folder_id)
+            .find_any(folder_id)
+            .filter(|t| t.is_folder())
             .map(|t| t.title.clone())
-            .unwrap_or_default();
+        else {
+            return;
+        };
+        if self.data.parent_of(tile_id).as_deref() == Some(folder_id) {
+            return;
+        }
+        let from_top = self.data.tiles.iter().any(|t| t.id == tile_id);
         self.push_undo("移入文件夹");
-        self.data.tiles.retain(|t| t.id != tile_id);
-        if let Some(f) = self.data.tiles.iter_mut().find(|t| t.id == folder_id) {
-            if let TileKind::Folder { children } = &mut f.kind {
+        let _ = self.detach_tile(tile_id);
+        if let Some(f) = self.data.find_any_mut(folder_id) {
+            if let Some(children) = f.children_mut() {
                 let mut child = tile.clone();
                 child.col = 0;
                 child.row = 0;
                 children.push(child);
             }
         }
-        layout::normalize_tiles(&mut self.data.tiles, self.data.settings.columns);
+        if from_top {
+            layout::normalize_tiles(&mut self.data.tiles, self.data.settings.columns);
+        }
         self.mark_dirty();
         self.toast(&format!("「{}」已移入文件夹「{}」", tile.title, folder_name));
         ctx.request_repaint();
@@ -925,11 +995,11 @@ impl TileApp {
         let Some(dragged) = self.data.tiles.iter().find(|t| t.id == dragged_id).cloned() else { return None };
         let Some(target) = self.data.tiles.iter().find(|t| t.id == target_id).cloned() else { return None };
         if !dragged.can_be_in_folder() || !target.can_be_in_folder() {
-            self.toast("只有程序 / 文件 / 网址磁贴可以合并为文件夹");
+            self.toast("只有程序 / 文件 / 网址 / 文件夹磁贴可以合并为文件夹");
             return None;
         }
         self.push_undo("合并为文件夹");
-        let existing = self.data.tiles.iter().filter(|t| t.is_folder()).count();
+        let existing = self.data.folder_count();
         let name = if existing == 0 {
             "新建文件夹".to_string()
         } else {
@@ -992,16 +1062,10 @@ impl TileApp {
     }
 
     pub fn move_child_to_main(&mut self, ctx: &egui::Context, folder_id: &str, child_id: &str, at: Option<(u32, u32)>) {
-        let mut child_opt = None;
-        if let Some(f) = self.data.tiles.iter_mut().find(|t| t.id == folder_id) {
-            if let TileKind::Folder { children } = &mut f.kind {
-                if let Some(pos) = children.iter().position(|c| c.id == child_id) {
-                    child_opt = Some(children.remove(pos));
-                }
-            }
-        }
-        let Some(child) = child_opt else { return };
+        let _ = folder_id;
+        let Some(child) = self.data.find_any(child_id).cloned() else { return };
         self.push_undo("移出文件夹");
+        let _ = self.detach_tile(child_id);
         let name = child.title.clone();
         self.add_tile(child, at);
         self.mark_dirty();
@@ -1010,24 +1074,49 @@ impl TileApp {
     }
 
     pub fn dissolve_folder(&mut self, ctx: &egui::Context, folder_id: &str) {
-        let children = match self.data.tiles.iter().find(|t| t.id == folder_id) {
-            Some(t) => match &t.kind {
-                TileKind::Folder { children } => children.clone(),
-                _ => return,
-            },
-            None => return,
+        let parent_id = self.data.parent_of(folder_id);
+        let insert_pos = if let Some(pid) = &parent_id {
+            self.data
+                .find_any(pid)
+                .and_then(|p| p.children())
+                .and_then(|ch| ch.iter().position(|c| c.id == folder_id))
+        } else {
+            self.data.tiles.iter().position(|t| t.id == folder_id)
         };
+        let Some(folder) = self.data.find_any(folder_id).cloned() else { return };
+        let TileKind::Folder { children } = folder.kind else { return };
         self.push_undo("解散文件夹");
-        self.data.tiles.retain(|t| t.id != folder_id);
-        for c in children {
-            self.data.tiles.push(c);
+        let _ = self.detach_tile(folder_id);
+        let nested = parent_id.is_some();
+        if let Some(pid) = &parent_id {
+            if let Some(p) = self.data.find_any_mut(pid) {
+                if let Some(ch) = p.children_mut() {
+                    let at = insert_pos.unwrap_or(ch.len()).min(ch.len());
+                    for (i, c) in children.into_iter().enumerate() {
+                        ch.insert((at + i).min(ch.len()), c);
+                    }
+                }
+            }
+        } else {
+            for c in children {
+                self.data.tiles.push(c);
+            }
+            layout::normalize_tiles(&mut self.data.tiles, self.data.settings.columns);
         }
-        layout::normalize_tiles(&mut self.data.tiles, self.data.settings.columns);
         if self.open_folder.as_deref() == Some(folder_id) {
-            self.open_folder = None;
+            self.open_folder = parent_id.clone();
+            if parent_id.is_none() {
+                self.folder_back.clear();
+            } else if self.folder_back.last() == parent_id.as_ref() {
+                self.folder_back.pop();
+            }
         }
         self.mark_dirty();
-        self.toast("文件夹已解散，子磁贴已回到主面板");
+        self.toast(if nested {
+            "文件夹已解散，子磁贴已移到上级文件夹"
+        } else {
+            "文件夹已解散，子磁贴已回到主面板"
+        });
         ctx.request_repaint();
     }
 
@@ -1223,6 +1312,8 @@ impl TileApp {
             }
         }
         // 覆盖模式
+        self.temp_pinned = self.data.settings.pinned;
+        platform::set_pinned(self.temp_pinned);
         self.data.settings.columns = self.data.settings.columns.clamp(4, 10);
         self.data.settings.gap = self.data.settings.gap.clamp(2.0, 20.0);
         layout::normalize_tiles(&mut self.data.tiles, self.data.settings.columns);
@@ -1269,6 +1360,8 @@ impl TileApp {
             let (d, existed) = store::load_data(&new_dir);
             if existed {
                 self.data = d;
+                self.temp_pinned = self.data.settings.pinned;
+                platform::set_pinned(self.temp_pinned);
                 self.data.settings.columns = self.data.settings.columns.clamp(4, 10);
                 layout::normalize_tiles(&mut self.data.tiles, self.data.settings.columns);
                 if let Some(hk) = self.hotkey.as_mut() {
@@ -1362,8 +1455,8 @@ impl TileApp {
             if let Some(avg) = icons::average_icon_color(&ps) {
                 tile.color = rgb_to_hex(mix_color(avg, [10, 10, 10], 0.28));
             }
-            if let Some(f) = self.data.tiles.iter_mut().find(|t| t.id == folder_id) {
-                if let TileKind::Folder { children } = &mut f.kind {
+            if let Some(f) = self.data.find_any_mut(folder_id) {
+                if let Some(children) = f.children_mut() {
                     tile.col = 0;
                     tile.row = 0;
                     children.push(tile);
@@ -1378,8 +1471,8 @@ impl TileApp {
     }
 
     pub fn reorder_folder_child(&mut self, folder_id: &str, from: usize, to: usize) {
-        if let Some(f) = self.data.tiles.iter_mut().find(|t| t.id == folder_id) {
-            if let TileKind::Folder { children } = &mut f.kind {
+        if let Some(f) = self.data.find_any_mut(folder_id) {
+            if let Some(children) = f.children_mut() {
                 if from < children.len() && to < children.len() && from != to {
                     let c = children.remove(from);
                     children.insert(to, c);
@@ -1389,18 +1482,52 @@ impl TileApp {
         }
     }
 
-    /* ============================ 临时置顶 / 边框缩放 ============================ */
+    /* ============================ 置顶（记住到配置） / 边框缩放 ============================ */
 
-    /// 切换临时置顶（仅本次运行有效，不写入配置）
+    /// 切换置顶（写入配置，下次启动自动恢复）
     pub fn toggle_temp_pin(&mut self, ctx: &egui::Context) {
         self.temp_pinned = !self.temp_pinned;
         platform::set_pinned(self.temp_pinned);
+        self.data.settings.pinned = self.temp_pinned;
+        self.mark_dirty();
         if self.temp_pinned {
-            self.toast("已临时置顶：保持最上层，失焦也不会收起（再次点击取消）");
+            self.toast("已置顶：保持最上层，失焦也不会收起（已记住，下次启动保持）");
         } else {
             self.toast("已取消置顶");
         }
         ctx.request_repaint();
+    }
+
+    /// 打开「添加商店应用（UWP）」选择框，后台读取开始菜单应用列表
+    pub fn open_uwp_picker(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(platform::list_uwp_apps());
+        });
+        self.uwp_rx = Some(rx);
+        self.uwp_picker = Some(UwpPicker {
+            apps: Vec::new(),
+            loading: true,
+            error: None,
+            query: String::new(),
+            focus: true,
+        });
+        ctx.request_repaint();
+    }
+
+    /// 添加 UWP 商店应用磁贴：自动通过 AppsFolder 提取高清图标与配色
+    pub fn add_uwp_tile(&mut self, name: &str, app_id: &str) -> String {
+        let path = format!("shell:AppsFolder\\{app_id}");
+        let mut tile = Tile::new_app(&path, "", name.to_string());
+        if let Some(icon) = icons::extract_icon_png_b64(&path) {
+            tile.icon = Some(icon);
+        }
+        if let Some(avg) = icons::average_icon_color(&path) {
+            tile.color = rgb_to_hex(mix_color(avg, [10, 10, 10], 0.28));
+        }
+        let id = self.add_tile(tile, None);
+        self.save_now();
+        id
     }
 
     fn cancel_window_resize(&mut self, ctx: &egui::Context) {
@@ -1539,10 +1666,14 @@ impl TileApp {
             self.rename_dialog = None;
         } else if self.url_dialog.is_some() {
             self.url_dialog = None;
+        } else if self.uwp_picker.is_some() {
+            self.uwp_picker = None;
+            self.uwp_rx = None;
         } else if self.pending_import.is_some() {
             self.pending_import = None;
         } else if let Some(fid) = self.open_folder.clone() {
             self.open_folder = None;
+            self.folder_back.clear();
             self.drag = None;
             let _ = fid;
         } else if self.todo_open {
@@ -1780,14 +1911,14 @@ impl eframe::App for TileApp {
             }
         }
 
-        // 临时置顶期间定期校验并恢复最上层（防止被其他程序/系统改掉 Z 序）
+        // 置顶期间定期校验并恢复最上层（防止被其他程序/系统改掉 Z 序）
         if self.visible && self.temp_pinned && now >= self.pin_check_at {
             self.pin_check_at = now + 0.5;
             platform::ensure_pinned();
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        // 失焦自动收起（带文件拖放/按住鼠标/临时置顶的豁免：置顶时失焦也保持显示在最上层）
+        // 失焦自动收起（带文件拖放/按住鼠标/置顶的豁免：置顶时失焦也保持显示在最上层）
         if self.visible
             && self.focus_granted
             && self.data.settings.close_on_blur

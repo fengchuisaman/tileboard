@@ -61,9 +61,9 @@ impl TileApp {
                         ui.label(RichText::new("设置").size(17.0).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let tip = if temp_pinned {
-                                "已临时置顶：保持最上层，失焦也不会收起；点击取消（不写入配置，重启后恢复）"
+                                "已置顶：保持最上层，失焦也不会收起；点击取消（已记住，下次启动保持）"
                             } else {
-                                "临时置顶：让面板始终显示在其他窗口之上（失焦不收起）"
+                                "置顶：让面板始终显示在其他窗口之上（失焦不收起，会记住到配置）"
                             };
                             if pin_button(ui, pal, temp_pinned).on_hover_text(tip).clicked() {
                                 want_pin = true;
