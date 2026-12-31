@@ -38,6 +38,7 @@ impl TileApp {
         let mut autostart_new: Option<bool> = None;
         let mut dirty = false;
         let mut cols_changed = false;
+        let mut enlarge_changed = false;
         let mut back = false;
         let mut want_pin = false;
         let temp_pinned = self.temp_pinned;
@@ -172,6 +173,19 @@ impl TileApp {
                         if ui.checkbox(&mut s.animations, "启用布局过渡动画").changed() {
                             dirty = true;
                         }
+                        if ui
+                            .checkbox(
+                                &mut s.folder_enlarge_tiles,
+                                "打开文件夹时放大磁贴铺满弹窗（方便查找点击）",
+                            )
+                            .on_hover_text(
+                                "开启后，点击文件夹弹出的列表会按弹窗可用空间放大子磁贴和图标，列数仍与文件夹缩略图一致；一屏放不下时自动分页，可用滚轮或在空白处拖动翻页",
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                            enlarge_changed = true;
+                        }
                         let mut auto = s.autostart;
                         if ui
                             .checkbox(&mut auto, "开机自启（登录 Windows 后自动在托盘运行）")
@@ -304,6 +318,10 @@ impl TileApp {
             let cols = self.data.settings.columns.clamp(4, 10);
             crate::layout::normalize_tiles(&mut self.data.tiles, cols);
             self.anim.clear();
+        }
+        if enlarge_changed {
+            self.folder_page = 0;
+            self.folder_swipe = None;
         }
         if dirty {
             self.mark_dirty();

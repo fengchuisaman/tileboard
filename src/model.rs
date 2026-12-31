@@ -354,6 +354,9 @@ pub struct Settings {
     /// 是否置顶（记住到配置，下次启动恢复）
     #[serde(default)]
     pub pinned: bool,
+    /// 打开文件夹浮层时放大子磁贴、尽量铺满弹窗空间（方便查找点击）
+    #[serde(default)]
+    pub folder_enlarge_tiles: bool,
 }
 
 fn default_hotkey() -> String {
@@ -398,6 +401,7 @@ impl Default for Settings {
             window_scale: None,
             window_size: None,
             pinned: false,
+            folder_enlarge_tiles: false,
         }
     }
 }

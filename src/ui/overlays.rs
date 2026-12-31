@@ -149,7 +149,31 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
     let cols_f = preview_cols
         .unwrap_or_else(|| (((inner_w + MGAP) / (MINI + MGAP)).floor() as usize).max(1))
         .max(1);
-    let rows_per_page = (((list_max_h + MGAP) / (MINI + MGAP)).floor() as usize).max(1);
+    // 可选优化：开启「打开文件夹时放大磁贴铺满弹窗」后，按弹窗空间放大子磁贴（列数仍与缩略图一致）；
+    // 一页能放下就同时铺满高度，放不下则保持放大尺寸按可用高度分页。
+    const ENLARGE_MAX_CELL: f32 = 240.0;
+    let enlarge = app.data.settings.folder_enlarge_tiles;
+    let (mini, gap_m, rows_per_page) = if enlarge && !children.is_empty() {
+        let gap = MGAP;
+        let width_cell = ((inner_w - gap * (cols_f as f32 - 1.0)) / cols_f as f32)
+            .floor()
+            .clamp(48.0, ENLARGE_MAX_CELL);
+        let total_rows_all = children.len().div_ceil(cols_f).max(1);
+        let avail_one = (content.height() - 140.0).max(96.0);
+        let cell_all = ((avail_one - gap * (total_rows_all as f32 - 1.0)) / total_rows_all as f32)
+            .floor();
+        if total_rows_all == 1 || cell_all >= 72.0 {
+            let mini = width_cell.min(cell_all.max(48.0)).clamp(48.0, ENLARGE_MAX_CELL);
+            (mini, gap, total_rows_all)
+        } else {
+            let avail_multi = (content.height() - 176.0).max(96.0);
+            let rows = (((avail_multi + gap) / (width_cell + gap)).floor() as usize).max(1);
+            (width_cell, gap, rows)
+        }
+    } else {
+        let rows = (((list_max_h + MGAP) / (MINI + MGAP)).floor() as usize).max(1);
+        (MINI, MGAP, rows)
+    };
     let per_page = (cols_f * rows_per_page).max(1);
     let pages = children.len().div_ceil(per_page).max(1);
     if app.folder_page >= pages {
@@ -161,7 +185,8 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
     let page_len = page_end.saturating_sub(page_start);
     let total_rows = children.len().div_ceil(cols_f).max(1);
     let rows_show = total_rows.min(rows_per_page);
-    let grid_h = rows_show as f32 * (MINI + MGAP) - MGAP;
+    let grid_h = rows_show as f32 * (mini + gap_m) - gap_m;
+    let rad = mini_radius(mini);
 
     let mut acts: Vec<FolderAct> = Vec::new();
     let mut ctx_acts: Vec<TileCtxAction> = Vec::new();
@@ -271,7 +296,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
 
             for li in 0..page_len {
                 let child = &children[page_start + li];
-                let crect = child_cell_rect(grid_rect, cols_f, li, page_len);
+                let crect = child_cell_rect(grid_rect, cols_f, li, page_len, mini, gap_m);
                 let resp = ui.interact(crect, Id::new(("tb_child", child.id.as_str())), Sense::click_and_drag());
                 if resp.hovered()
                     && dragging_id.as_deref() != Some(child.id.as_str())
@@ -286,9 +311,9 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     let tex = child.icon.as_deref().and_then(|b| app.icon_tex(ctx, b));
                     let bg0 = tile_bg(child);
                     let bg = if resp.hovered() { mixc(bg0, Color32::WHITE, 0.12) } else { bg0 };
-                    paint_mini(ui.painter(), pal, child, crect, tex, bg, 8);
+                    paint_mini(ui.painter(), pal, child, crect, tex, bg, rad);
                     if resp.hovered() {
-                        ui.painter().rect_stroke(crect, CornerRadius::same(8), Stroke::new(1.5_f32, with_alpha(Color32::WHITE, 70)), StrokeKind::Inside);
+                        ui.painter().rect_stroke(crect, CornerRadius::same(rad), Stroke::new(1.5_f32, with_alpha(Color32::WHITE, 70)), StrokeKind::Inside);
                     }
                     // 拖拽子磁贴悬停在文件夹子项上：高亮提示可嵌套放入
                     let drop_target = app
@@ -299,7 +324,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     if drop_target.as_deref() == Some(child.id.as_str()) {
                         ui.painter().rect_stroke(
                             crect.expand(2.0),
-                            CornerRadius::same(10),
+                            CornerRadius::same(rad.saturating_add(2)),
                             Stroke::new(2.2_f32, pal.accent),
                             StrokeKind::Outside,
                         );
@@ -369,7 +394,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     if !c.is_folder() {
                         continue;
                     }
-                    let cr = child_cell_rect(grid_rect, cols_f, li, page_len);
+                    let cr = child_cell_rect(grid_rect, cols_f, li, page_len, mini, gap_m);
                     if cr.contains(pt) {
                         target_id = c.id.clone();
                         target_name = c.title.clone();
@@ -428,7 +453,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                 if pressed {
                     // 只有按在网格空白处（不在任何子磁贴矩形上）才开始拖动翻页，避免和磁贴拖拽冲突
                     let on_child = (0..page_len)
-                        .any(|li| child_cell_rect(grid_rect, cols_f, li, page_len).contains(pt));
+                        .any(|li| child_cell_rect(grid_rect, cols_f, li, page_len, mini, gap_m).contains(pt));
                     app.folder_swipe = if !on_child && grid_rect.contains(pt) { Some(pt) } else { None };
                 }
                 if let Some(start) = app.folder_swipe {
@@ -492,7 +517,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                                         if c.id == d2.id || !c.is_folder() {
                                             continue;
                                         }
-                                        let cr = child_cell_rect(grid_rect, cols_f, li, len);
+                                        let cr = child_cell_rect(grid_rect, cols_f, li, len, mini, gap_m);
                                         if cr.contains(p) && !app.data.is_inside(&c.id, &d2.id) {
                                             hover_into = Some(c.id.clone());
                                             break;
@@ -504,7 +529,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                                     // 当前页内拖动排序：吸附到最近的槽位（列数与缩略图一致）
                                     let mut best: Option<(usize, f32)> = None;
                                     for li in 0..len {
-                                        let cr = child_cell_rect(grid_rect, cols_f, li, len);
+                                        let cr = child_cell_rect(grid_rect, cols_f, li, len, mini, gap_m);
                                         let dd = (cr.center() - p).length_sq();
                                         if best.map(|(_, bd)| dd < bd).unwrap_or(true) {
                                             best = Some((li, dd));
@@ -553,7 +578,7 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("tb_drag_child")));
         let tex = child.icon.as_deref().and_then(|b| app.icon_tex(ctx, b));
         let bg = mixc(tile_bg(&child), Color32::WHITE, 0.10);
-        paint_mini(&painter, pal, &child, rect, tex, bg, 8);
+        paint_mini(&painter, pal, &child, rect, tex, bg, mini_radius(rect.width()));
         let hover_into = app
             .drag
             .as_ref()
@@ -613,24 +638,39 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
 }
 
 /// 浮层网格中当前页第 idx 个子磁贴的矩形：列数与文件夹缩略图一致，每行在可用宽度内居中（同缩略图排版）
-fn child_cell_rect(grid_rect: Rect, cols: usize, idx: usize, count_on_page: usize) -> Rect {
+fn child_cell_rect(
+    grid_rect: Rect,
+    cols: usize,
+    idx: usize,
+    count_on_page: usize,
+    mini: f32,
+    gap: f32,
+) -> Rect {
     let cols = cols.max(1);
     let col = idx % cols;
     let row = idx / cols;
     let row_first = row * cols;
     let n_row = count_on_page.saturating_sub(row_first).min(cols).max(1);
-    let row_w = n_row as f32 * MINI + (n_row as f32 - 1.0) * MGAP;
-    let x = grid_rect.center().x - row_w / 2.0 + col as f32 * (MINI + MGAP);
-    let y = grid_rect.top() + row as f32 * (MINI + MGAP);
-    Rect::from_min_size(pos2(x, y), vec2(MINI, MINI))
+    let row_w = n_row as f32 * mini + (n_row as f32 - 1.0) * gap;
+    let x = grid_rect.center().x - row_w / 2.0 + col as f32 * (mini + gap);
+    let y = grid_rect.top() + row as f32 * (mini + gap);
+    Rect::from_min_size(pos2(x, y), vec2(mini, mini))
+}
+
+/// 放大子磁贴时的圆角：按 84pt 基准等比放大（8~20）
+fn mini_radius(mini: f32) -> u8 {
+    (8.0 * (mini / MINI)).round().clamp(8.0, 20.0) as u8
 }
 
 fn paint_mini(painter: &egui::Painter, _pal: &Palette, tile: &Tile, rect: Rect, tex: Option<TextureId>, bg: Color32, radius: u8) {
     let fg = text_on(tile_bg(tile));
+    // 放大模式：图标与标题随磁贴尺寸等比放大（以 84pt 为基准）
+    let s = (rect.width() / MINI).clamp(0.85, 3.2);
     painter.rect_filled(rect, CornerRadius::same(radius), bg);
+    let isz = 34.0 * s;
     let irect = Rect::from_center_size(
         pos2(rect.center().x, rect.top() + rect.height() * 0.40),
-        vec2(34.0, 34.0),
+        vec2(isz, isz),
     );
     if let Some(tex) = tex {
         painter.image(
@@ -640,14 +680,14 @@ fn paint_mini(painter: &egui::Painter, _pal: &Palette, tile: &Tile, rect: Rect, 
             Color32::WHITE,
         );
     } else if tile.is_folder() {
-        paint_folder_glyph(painter, irect.shrink(3.0), fg);
+        paint_folder_glyph(painter, irect.shrink(3.0 * s), fg);
     } else {
         paint_letter(painter, irect, &tile.title, fg);
     }
-    let font = FontId::proportional(10.5);
-    let txt = fit_text(painter, &tile.title, &font, rect.width() - 8.0);
+    let font = FontId::proportional((10.5 * s).clamp(10.5, 26.0));
+    let txt = fit_text(painter, &tile.title, &font, (rect.width() - 8.0 * s).max(8.0));
     painter.text(
-        pos2(rect.center().x, rect.bottom() - 6.0),
+        pos2(rect.center().x, rect.bottom() - 6.0 * s),
         Align2::CENTER_BOTTOM,
         txt,
         font,
