@@ -1248,13 +1248,7 @@ impl TileApp {
             ))
         };
 
-        let area = if tiny {
-            rect
-        } else if single_row {
-            Rect::from_min_max(rect.min, pos2(rect.left() + rect.height(), rect.max.y))
-        } else {
-            Rect::from_min_max(rect.min, pos2(rect.max.x, rect.bottom() - 22.0))
-        };
+        let (area, gap) = folder_preview_area(w, h, rect);
 
         if children.is_empty() {
             let s = (area.width().min(area.height()) * 0.42).clamp(16.0, 72.0);
@@ -1262,39 +1256,8 @@ impl TileApp {
         } else {
             // 自适应网格：尽量把所有子磁贴的缩略图都排进去（例如 5 个就排成 3+2 两行），
             // 只有数量多到缩略图会小到看不清时，才截断为能清晰容纳的前若干个（角落仍显示总数）
-            const MIN_CELL: f32 = 16.0;
-            let total = children.len();
-            let gap = if area.width().min(area.height()) < 96.0 { 3.0 } else { 4.0 };
-            // 给定显示数量，选让单元格尽量大的行列布局（同样大小时优先行数少、偏横向）
-            let layout_for = |k: usize| -> (usize, f32) {
-                let k = k.max(1);
-                let mut best_cols = 1usize;
-                let mut best_rows = k;
-                let mut best_cell = f32::MIN;
-                for cols in 1..=k {
-                    let rows = k.div_ceil(cols);
-                    let cw = (area.width() - gap * (cols as f32 - 1.0)) / cols as f32;
-                    let ch = (area.height() - gap * (rows as f32 - 1.0)) / rows as f32;
-                    let cell = cw.min(ch);
-                    let better = cell > best_cell + 0.01
-                        || ((cell - best_cell).abs() <= 0.01 && rows < best_rows);
-                    if better {
-                        best_cols = cols;
-                        best_rows = rows;
-                        best_cell = cell;
-                    }
-                }
-                (best_cols, best_cell)
-            };
-            let mut show = total;
-            let (mut cols_n, mut mini) = layout_for(show);
-            while show > 1 && mini < MIN_CELL {
-                show -= 1;
-                let (c, m) = layout_for(show);
-                cols_n = c;
-                mini = m;
-            }
-            let rows_total = show.div_ceil(cols_n).max(1);
+            let (show, cols_n, rows_total, mini) =
+                folder_grid_layout(area.width(), area.height(), children.len(), gap);
             let total_h = rows_total as f32 * mini + (rows_total as f32 - 1.0) * gap;
             let mut y = area.center().y - total_h / 2.0;
             let mut idx = 0usize;
@@ -1739,4 +1702,92 @@ fn paint_merge_target(p: &egui::Painter, rect: Rect, pal: &Palette, t: f32) {
     p.circle_filled(bc, br + 1.5, with_alpha(Color32::BLACK, 60));
     p.circle_filled(bc, br, with_alpha(pal.accent, 245));
     paint_folder_glyph(p, Rect::from_center_size(bc, vec2(br * 1.15, br * 1.15)), pal.accent_text);
+}
+
+/// 文件夹磁贴中缩略图预览区域与间距（与 paint_folder_tile 的排版一致）
+pub fn folder_preview_area(w_cells: u32, h_cells: u32, rect: Rect) -> (Rect, f32) {
+    let tiny = w_cells == 1 && h_cells == 1;
+    let single_row = h_cells == 1 && w_cells > 1;
+    let area = if tiny {
+        rect
+    } else if single_row {
+        Rect::from_min_max(rect.min, pos2(rect.left() + rect.height(), rect.max.y))
+    } else {
+        Rect::from_min_max(rect.min, pos2(rect.max.x, rect.bottom() - 22.0))
+    };
+    let gap = if area.width().min(area.height()) < 96.0 { 3.0 } else { 4.0 };
+    (area, gap)
+}
+
+/// 文件夹缩略图的自适应网格布局：返回 (显示数量 show, 列数, 行数, 单元格边长)。
+/// 尽量把子项都排进去（例如 5 个排成 3+2），只有单元格会小于 16pt 看不清时才截断显示数量。
+/// 文件夹浮层用同一函数保证打开后的列数与缩略图一致。
+pub fn folder_grid_layout(area_w: f32, area_h: f32, total: usize, gap: f32) -> (usize, usize, usize, f32) {
+    const MIN_CELL: f32 = 16.0;
+    if total == 0 {
+        return (0, 1, 0, 0.0);
+    }
+    // 给定显示数量，选让单元格尽量大的行列布局（同样大小时优先行数少、偏横向）
+    let layout_for = |k: usize| -> (usize, usize, f32) {
+        let k = k.max(1);
+        let mut best_cols = 1usize;
+        let mut best_rows = k;
+        let mut best_cell = f32::MIN;
+        for cols in 1..=k {
+            let rows = k.div_ceil(cols);
+            let cw = (area_w - gap * (cols as f32 - 1.0)) / cols as f32;
+            let ch = (area_h - gap * (rows as f32 - 1.0)) / rows as f32;
+            let cell = cw.min(ch);
+            let better = cell > best_cell + 0.01
+                || ((cell - best_cell).abs() <= 0.01 && rows < best_rows);
+            if better {
+                best_cols = cols;
+                best_rows = rows;
+                best_cell = cell;
+            }
+        }
+        (best_cols, best_rows, best_cell)
+    };
+    let mut show = total;
+    let (mut cols, mut rows, mut cell) = layout_for(show);
+    while show > 1 && cell < MIN_CELL {
+        show -= 1;
+        let (c, r, m) = layout_for(show);
+        cols = c;
+        rows = r;
+        cell = m;
+    }
+    (show, cols, rows, cell)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TileSize;
+
+    #[test]
+    fn folder_grid_prefers_balanced_rows() {
+        // 5 个缩略图在方形区域里排成 3+2（优先单元格最大且偏横向）
+        let (show, cols, rows, cell) = folder_grid_layout(120.0, 120.0, 5, 4.0);
+        assert_eq!((show, cols, rows), (5, 3, 2));
+        assert!(cell > 30.0);
+        // 12 个在 2x2 磁贴的缩略图区域（120x98）里应为 4 列 3 行
+        let (show, cols, rows, _) = folder_grid_layout(120.0, 98.0, 12, 4.0);
+        assert_eq!((show, cols, rows), (12, 4, 3));
+        // 数量极多时才截断，但列数保持稳定
+        let (show, cols, rows, cell) = folder_grid_layout(120.0, 98.0, 200, 4.0);
+        assert!(show < 200 && cols >= 1 && rows >= 1);
+        assert!(cell >= 16.0);
+    }
+
+    #[test]
+    fn preview_area_matches_tile_shape() {
+        let r = Rect::from_min_size(pos2(18.0, 52.0), vec2(120.0, 120.0));
+        let (area, gap) = folder_preview_area(TileSize::MEDIUM.cells().0, TileSize::MEDIUM.cells().1, r);
+        assert_eq!(area.height(), r.height() - 22.0);
+        assert_eq!(gap, 4.0);
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 56.0));
+        let (area, _) = folder_preview_area(4, 1, wide);
+        assert_eq!(area.width(), 56.0);
+    }
 }

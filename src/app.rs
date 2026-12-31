@@ -195,6 +195,10 @@ pub struct TileApp {
     pub open_folder: Option<String>,
     /// 嵌套文件夹的「返回」栈：进入子文件夹时把上级文件夹 id 压栈
     pub folder_back: Vec<String>,
+    /// 文件夹浮层当前页码（从 0 开始；列数与缩略图一致，展示不下时分页）
+    pub folder_page: usize,
+    /// 文件夹浮层空白处拖动翻页的起始指针位置
+    pub folder_swipe: Option<egui::Pos2>,
     /// 商店应用（UWP）选择框
     pub uwp_picker: Option<UwpPicker>,
     /// 后台读取开始菜单 UWP 应用列表的接收端
@@ -332,6 +336,8 @@ impl TileApp {
             resizing: None,
             open_folder: None,
             folder_back: Vec::new(),
+            folder_page: 0,
+            folder_swipe: None,
             uwp_picker: None,
             uwp_rx: None,
             todo_open: false,
@@ -603,6 +609,8 @@ impl TileApp {
         self.merge_fx = None;
         self.open_folder = None;
         self.folder_back.clear();
+        self.folder_page = 0;
+        self.folder_swipe = None;
         self.uwp_picker = None;
         self.uwp_rx = None;
         self.todo_open = false;
@@ -866,6 +874,8 @@ impl TileApp {
                     self.folder_back.clear();
                 }
                 self.open_folder = Some(tile.id.clone());
+                self.folder_page = 0;
+                self.folder_swipe = None;
             }
             TileKind::Clock => {}
             TileKind::Todo => {
@@ -1149,6 +1159,8 @@ impl TileApp {
         }
         if self.open_folder.as_deref() == Some(folder_id) {
             self.open_folder = parent_id.clone();
+            self.folder_page = 0;
+            self.folder_swipe = None;
             if parent_id.is_none() {
                 self.folder_back.clear();
             } else if self.folder_back.last() == parent_id.as_ref() {
@@ -1376,6 +1388,9 @@ impl TileApp {
         }
         self.undo_stack.clear();
         self.open_folder = None;
+        self.folder_back.clear();
+        self.folder_page = 0;
+        self.folder_swipe = None;
         self.anim.clear();
         self.save_now();
         self.toast(if applied_settings {
@@ -1773,6 +1788,8 @@ impl TileApp {
         } else if let Some(fid) = self.open_folder.clone() {
             self.open_folder = None;
             self.folder_back.clear();
+            self.folder_page = 0;
+            self.folder_swipe = None;
             self.drag = None;
             let _ = fid;
         } else if self.todo_open {

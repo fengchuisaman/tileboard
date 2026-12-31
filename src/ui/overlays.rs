@@ -3,7 +3,7 @@
 use crate::app::*;
 use crate::model::*;
 use crate::platform;
-use crate::ui::grid::{build_tile_menu, paint_folder_glyph, paint_letter, TileCtxAction};
+use crate::ui::grid::{build_tile_menu, folder_grid_layout, folder_preview_area, paint_folder_glyph, paint_letter, TileCtxAction};
 use crate::ui::widgets::*;
 use crate::ui::Palette;
 use eframe::egui::{
@@ -62,6 +62,8 @@ pub fn draw(app: &mut TileApp, ctx: &egui::Context, pal: &Palette) {
         if app.open_folder.is_some() {
             app.open_folder = None;
             app.folder_back.clear();
+            app.folder_page = 0;
+            app.folder_swipe = None;
             app.drag = None;
         } else if app.uwp_picker.is_some() {
             app.uwp_picker = None;
@@ -112,26 +114,60 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
     let Some(folder) = app.data.find_any(&fid).cloned() else {
         app.open_folder = None;
         app.folder_back.clear();
+        app.folder_page = 0;
+        app.folder_swipe = None;
         return;
     };
     let children: Vec<Tile> = match &folder.kind {
         TileKind::Folder { children } => children.clone(),
         _ => {
             app.open_folder = None;
+            app.folder_page = 0;
+            app.folder_swipe = None;
             return;
         }
     };
     let content = ctx.screen_rect();
     let win_w = (content.width() - 24.0).max(260.0);
-    // 列表高度按当前窗口可用高度收缩，窗口较矮时在列表内滚动，避免对话框超出窗口
+    // 可用高度：超过时按页展示（保持列数一致），不再用纵向滚动条
     let list_max_h = (content.height() - 100.0).max(60.0);
+    let inner_w = win_w - 32.0;
+
+    // 列数与主面板该文件夹磁贴的缩略图预览保持一致（同一套排版函数）；
+    // 嵌套子文件夹没有主面板缩略图，按浮层宽度自适应列数（跨页保持同一列数）。
+    let preview_cols: Option<usize> = if children.is_empty() {
+        None
+    } else {
+        app.data.tiles.iter().find(|t| t.id == fid).map(|top| {
+            let geo = app.geo();
+            let rect = TileApp::tile_rect(&geo, top.col, top.row, top.size);
+            let (tw, th) = top.size.cells();
+            let (area, gap) = folder_preview_area(tw, th, rect);
+            folder_grid_layout(area.width(), area.height(), children.len(), gap).1
+        })
+    };
+    let cols_f = preview_cols
+        .unwrap_or_else(|| (((inner_w + MGAP) / (MINI + MGAP)).floor() as usize).max(1))
+        .max(1);
+    let rows_per_page = (((list_max_h + MGAP) / (MINI + MGAP)).floor() as usize).max(1);
+    let per_page = (cols_f * rows_per_page).max(1);
+    let pages = children.len().div_ceil(per_page).max(1);
+    if app.folder_page >= pages {
+        app.folder_page = pages - 1;
+    }
+    let page = app.folder_page;
+    let page_start = page * per_page;
+    let page_end = (page_start + per_page).min(children.len());
+    let page_len = page_end.saturating_sub(page_start);
+    let total_rows = children.len().div_ceil(cols_f).max(1);
+    let rows_show = total_rows.min(rows_per_page);
+    let grid_h = rows_show as f32 * (MINI + MGAP) - MGAP;
 
     let mut acts: Vec<FolderAct> = Vec::new();
     let mut ctx_acts: Vec<TileCtxAction> = Vec::new();
-    let mut grid_geom: Option<(Rect, usize)> = None;
+    let mut grid_geom: Option<Rect> = None;
     let mut child_tip: Option<(String, String, Rect)> = None;
-
-    let inner_w = win_w - 32.0;
+    let mut goto_page: Option<usize> = None;
     let win = egui::Window::new("tb_folder_win")
         .title_bar(false)
         .collapsible(false)
@@ -173,136 +209,147 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                 });
             });
             ui.add_space(2.0);
-            ui.label(
-                RichText::new("点击打开（文件夹可继续进入下一层）· 拖动可排序，拖到文件夹上可嵌套，拖出窗口移回主面板 · 右键更多操作")
-                    .size(11.0)
-                    .color(pal.dim),
-            );
+            let hint = if pages > 1 {
+                "列数与文件夹缩略图一致 · 滚轮或在网格空白处拖动翻页 · 拖动可排序，拖到文件夹上可嵌套，拖出窗口移回主面板 · 右键更多操作"
+            } else {
+                "列数与文件夹缩略图一致 · 点击打开（文件夹可继续进入下一层）· 拖动可排序，拖到文件夹上可嵌套，拖出窗口移回主面板 · 右键更多操作"
+            };
+            ui.label(RichText::new(hint).size(11.0).color(pal.dim));
             ui.add_space(4.0);
 
-            let avail_w = ui.available_width();
-            let cols_f = (((avail_w + MGAP) / (MINI + MGAP)).floor() as usize).max(1);
-            let rows_f = children.len().div_ceil(cols_f).max(1);
-            let grid_h = rows_f as f32 * (MINI + MGAP) - MGAP;
+            let avail_w = inner_w;
+            let (grid_rect, _) =
+                ui.allocate_exact_size(vec2(avail_w, grid_h.max(84.0)), Sense::hover());
+            grid_geom = Some(grid_rect);
 
-            egui::ScrollArea::vertical()
-                .max_height(list_max_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    let (grid_rect, _) =
-                        ui.allocate_exact_size(vec2(avail_w, grid_h.max(84.0)), Sense::hover());
-                    grid_geom = Some((grid_rect, cols_f));
+            // 背景右键（先注册，子磁贴在上层）
+            let bg_r = ui.interact(
+                Rect::from_min_size(grid_rect.min, vec2(avail_w, grid_h.max(84.0))),
+                Id::new("tb_folder_bg"),
+                Sense::click(),
+            );
+            #[allow(deprecated)]
+            bg_r.context_menu(|ui| {
+                if ui.button("添加程序 / 文件到此文件夹…").clicked() {
+                    acts.push(FolderAct::AddFiles);
+                    ui.close_menu();
+                }
+                if ui.button("新建子文件夹").clicked() {
+                    acts.push(FolderAct::AddSubfolder);
+                    ui.close_menu();
+                }
+                if ui.button("重命名文件夹").clicked() {
+                    acts.push(FolderAct::Rename);
+                    ui.close_menu();
+                }
+                if ui.button("刷新缩略图").clicked() {
+                    acts.push(FolderAct::RefreshIcons);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("解散文件夹").clicked() {
+                    acts.push(FolderAct::Dissolve);
+                    ui.close_menu();
+                }
+            });
 
-                    // 背景右键（先注册，子磁贴在上层）
-                    let bg_r = ui.interact(
-                        Rect::from_min_size(grid_rect.min, vec2(avail_w, grid_h.max(84.0))),
-                        Id::new("tb_folder_bg"),
-                        Sense::click(),
-                    );
-                    #[allow(deprecated)]
-                    bg_r.context_menu(|ui| {
-                        if ui.button("添加程序 / 文件到此文件夹…").clicked() {
-                            acts.push(FolderAct::AddFiles);
-                            ui.close_menu();
-                        }
-                        if ui.button("新建子文件夹").clicked() {
-                            acts.push(FolderAct::AddSubfolder);
-                            ui.close_menu();
-                        }
-                        if ui.button("重命名文件夹").clicked() {
-                            acts.push(FolderAct::Rename);
-                            ui.close_menu();
-                        }
-                        if ui.button("刷新缩略图").clicked() {
-                            acts.push(FolderAct::RefreshIcons);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("解散文件夹").clicked() {
-                            acts.push(FolderAct::Dissolve);
-                            ui.close_menu();
-                        }
-                    });
+            if children.is_empty() {
+                ui.painter().text(
+                    grid_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "文件夹为空\n点击右上角「＋ 添加」或「＋ 子文件夹」，也可以把其他磁贴拖进来",
+                    FontId::proportional(12.0),
+                    pal.dim,
+                );
+            }
 
-                    if children.is_empty() {
-                        ui.painter().text(
-                            grid_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "文件夹为空\n点击右上角「＋ 添加」或「＋ 子文件夹」，也可以把其他磁贴拖进来",
-                            FontId::proportional(12.0),
-                            pal.dim,
-                        );
+            let dragging_id = app
+                .drag
+                .as_ref()
+                .filter(|d| matches!(&d.source, DragSource::Folder(f) if *f == fid))
+                .map(|d| d.id.clone());
+
+            for li in 0..page_len {
+                let child = &children[page_start + li];
+                let crect = child_cell_rect(grid_rect, cols_f, li, page_len);
+                let resp = ui.interact(crect, Id::new(("tb_child", child.id.as_str())), Sense::click_and_drag());
+                if resp.hovered()
+                    && dragging_id.as_deref() != Some(child.id.as_str())
+                    && app.drag.is_none()
+                    && !child.title.trim().is_empty()
+                {
+                    child_tip = Some((child.id.clone(), child.title.clone(), crect));
+                }
+                if dragging_id.as_deref() == Some(child.id.as_str()) {
+                    // 被拖拽中的子磁贴，不在此处绘制（由浮动层绘制）
+                } else {
+                    let tex = child.icon.as_deref().and_then(|b| app.icon_tex(ctx, b));
+                    let bg0 = tile_bg(child);
+                    let bg = if resp.hovered() { mixc(bg0, Color32::WHITE, 0.12) } else { bg0 };
+                    paint_mini(ui.painter(), pal, child, crect, tex, bg, 8);
+                    if resp.hovered() {
+                        ui.painter().rect_stroke(crect, CornerRadius::same(8), Stroke::new(1.5_f32, with_alpha(Color32::WHITE, 70)), StrokeKind::Inside);
                     }
-
-                    let dragging_id = app
+                    // 拖拽子磁贴悬停在文件夹子项上：高亮提示可嵌套放入
+                    let drop_target = app
                         .drag
                         .as_ref()
                         .filter(|d| matches!(&d.source, DragSource::Folder(f) if *f == fid))
-                        .map(|d| d.id.clone());
-
-                    for (i, child) in children.iter().enumerate() {
-                        let col = (i % cols_f) as f32;
-                        let row = (i / cols_f) as f32;
-                        let crect = Rect::from_min_size(
-                            pos2(grid_rect.left() + col * (MINI + MGAP), grid_rect.top() + row * (MINI + MGAP)),
-                            vec2(MINI, MINI),
+                        .and_then(|d| d.hover_folder.clone());
+                    if drop_target.as_deref() == Some(child.id.as_str()) {
+                        ui.painter().rect_stroke(
+                            crect.expand(2.0),
+                            CornerRadius::same(10),
+                            Stroke::new(2.2_f32, pal.accent),
+                            StrokeKind::Outside,
                         );
-                        let resp = ui.interact(crect, Id::new(("tb_child", child.id.as_str())), Sense::click_and_drag());
-                        if resp.hovered()
-                            && dragging_id.as_deref() != Some(child.id.as_str())
-                            && app.drag.is_none()
-                            && !child.title.trim().is_empty()
-                        {
-                            child_tip = Some((child.id.clone(), child.title.clone(), crect));
-                        }
-                        if dragging_id.as_deref() == Some(child.id.as_str()) {
-                            // 被拖拽中的子磁贴，不在此处绘制（由浮动层绘制）
-                        } else {
-                            let tex = child.icon.as_deref().and_then(|b| app.icon_tex(ctx, b));
-                            let bg0 = tile_bg(child);
-                            let bg = if resp.hovered() { mixc(bg0, Color32::WHITE, 0.12) } else { bg0 };
-                            paint_mini(ui.painter(), pal, child, crect, tex, bg, 8);
-                            if resp.hovered() {
-                                ui.painter().rect_stroke(crect, CornerRadius::same(8), Stroke::new(1.5_f32, with_alpha(Color32::WHITE, 70)), StrokeKind::Inside);
-                            }
-                            // 拖拽子磁贴悬停在文件夹子项上：高亮提示可嵌套放入
-                            let drop_target = app
-                                .drag
-                                .as_ref()
-                                .filter(|d| matches!(&d.source, DragSource::Folder(f) if *f == fid))
-                                .and_then(|d| d.hover_folder.clone());
-                            if drop_target.as_deref() == Some(child.id.as_str()) {
-                                ui.painter().rect_stroke(
-                                    crect.expand(2.0),
-                                    CornerRadius::same(10),
-                                    Stroke::new(2.2_f32, pal.accent),
-                                    StrokeKind::Outside,
-                                );
-                            }
-                            if resp.drag_started() {
-                                let pointer = ctx
-                                    .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
-                                    .unwrap_or(crect.center());
-                                app.drag = Some(DragState {
-                                    source: DragSource::Folder(fid.clone()),
-                                    id: child.id.clone(),
-                                    grab: pointer - crect.min,
-                                    tile_rect: crect,
-                                    target: None,
-                                    hover_folder: None,
-                                    hover_merge: None,
-                                    hover_outside_folder: false,
-                                });
-                            } else if resp.clicked() {
-                                acts.push(FolderAct::OpenChild(child.id.clone()));
-                            }
-                            #[allow(deprecated)]
-                            resp.context_menu(|ui| {
-                                build_tile_menu(ui, pal, child, Some(&fid), &mut ctx_acts);
-                            });
-                        }
                     }
+                    if resp.drag_started() {
+                        let pointer = ctx
+                            .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+                            .unwrap_or(crect.center());
+                        app.drag = Some(DragState {
+                            source: DragSource::Folder(fid.clone()),
+                            id: child.id.clone(),
+                            grab: pointer - crect.min,
+                            tile_rect: crect,
+                            target: None,
+                            hover_folder: None,
+                            hover_merge: None,
+                            hover_outside_folder: false,
+                        });
+                    } else if resp.clicked() {
+                        acts.push(FolderAct::OpenChild(child.id.clone()));
+                    }
+                    #[allow(deprecated)]
+                    resp.context_menu(|ui| {
+                        build_tile_menu(ui, pal, child, Some(&fid), &mut ctx_acts);
+                    });
+                }
+            }
+
+            // 分页导航（按钮；鼠标滚轮与空白处拖动见窗口外处理）
+            if pages > 1 {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if pill_button(ui, pal, "‹ 上一页", false, false).clicked() && page > 0 {
+                        goto_page = Some(page - 1);
+                    }
+                    ui.label(
+                        RichText::new(format!("第 {} / {} 页", page + 1, pages))
+                            .size(11.5)
+                            .color(pal.dim),
+                    );
+                    if pill_button(ui, pal, "下一页 ›", false, false).clicked() && page + 1 < pages {
+                        goto_page = Some(page + 1);
+                    }
+                    ui.label(
+                        RichText::new("滚轮或在网格空白处左右 / 上下拖动即可翻页")
+                            .size(11.0)
+                            .color(pal.dim),
+                    );
                 });
+            }
         });
 
     let win_rect = win.map(|w| w.response.rect).unwrap_or(Rect::NOTHING);
@@ -315,19 +362,14 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let mut target_id = fid.clone();
         let mut target_name = folder.title.clone();
-        if let (Some(pt), Some((grid_rect, cols_f))) = (pointer, grid_geom) {
+        if let (Some(pt), Some(grid_rect)) = (pointer, grid_geom) {
             if grid_rect.contains(pt) {
-                for (i, c) in children.iter().enumerate() {
+                for li in 0..page_len {
+                    let c = &children[page_start + li];
                     if !c.is_folder() {
                         continue;
                     }
-                    let cr = Rect::from_min_size(
-                        pos2(
-                            grid_rect.left() + (i % cols_f) as f32 * (MINI + MGAP),
-                            grid_rect.top() + (i / cols_f) as f32 * (MINI + MGAP),
-                        ),
-                        vec2(MINI, MINI),
-                    );
+                    let cr = child_cell_rect(grid_rect, cols_f, li, page_len);
                     if cr.contains(pt) {
                         target_id = c.id.clone();
                         target_name = c.title.clone();
@@ -363,6 +405,60 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
         hover_tip_clear(ctx, child_tip_key);
     }
 
+    /* ---- 翻页：按钮 / 鼠标滚轮 / 网格空白处拖动 ---- */
+    let mut want_page: Option<usize> = goto_page;
+    if pages > 1 && app.drag.is_none() {
+        let pointer_in_win = ctx
+            .input(|i| i.pointer.hover_pos())
+            .map(|p| win_rect.contains(p))
+            .unwrap_or(false);
+        if pointer_in_win {
+            let wheel = ctx.input(|i| i.raw_scroll_delta.y);
+            if wheel < -0.5 && page + 1 < pages {
+                want_page = Some(page + 1);
+            } else if wheel > 0.5 && page > 0 {
+                want_page = Some(page - 1);
+            }
+        }
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let ptr = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+        if primary_down {
+            if let (Some(pt), Some(grid_rect)) = (ptr, grid_geom) {
+                if pressed {
+                    // 只有按在网格空白处（不在任何子磁贴矩形上）才开始拖动翻页，避免和磁贴拖拽冲突
+                    let on_child = (0..page_len)
+                        .any(|li| child_cell_rect(grid_rect, cols_f, li, page_len).contains(pt));
+                    app.folder_swipe = if !on_child && grid_rect.contains(pt) { Some(pt) } else { None };
+                }
+                if let Some(start) = app.folder_swipe {
+                    let dx = pt.x - start.x;
+                    let dy = pt.y - start.y;
+                    if dx.abs() > 48.0 || dy.abs() > 48.0 {
+                        let forward = if dx.abs() >= dy.abs() { dx < 0.0 } else { dy < 0.0 };
+                        if forward && page + 1 < pages {
+                            want_page = Some(page + 1);
+                        } else if !forward && page > 0 {
+                            want_page = Some(page - 1);
+                        }
+                        // 重置起点，支持一次按住连续翻多页
+                        app.folder_swipe = Some(pt);
+                    }
+                }
+            }
+        } else {
+            app.folder_swipe = None;
+        }
+    } else {
+        app.folder_swipe = None;
+    }
+    if let Some(pg) = want_page {
+        if pg != page && pg < pages {
+            app.folder_page = pg;
+            ctx.request_repaint();
+        }
+    }
+
     /* ---- 子磁贴拖入拖出 ---- */
     let mut floating: Option<(Tile, Rect, bool)> = None;
     if let Some(d) = app.drag.clone() {
@@ -382,22 +478,21 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                     .unwrap_or(false);
                 if down {
                     if inside_win {
-                        if let Some((grid_rect, cols_f)) = grid_geom {
+                        if let Some(grid_rect) = grid_geom {
                             if let Some(ch) = app.data.find_any(&fid).and_then(|t| t.children()).cloned() {
                                 let n = ch.len();
-                                // 悬停在某个子文件夹上 → 准备嵌套放入（不能放进自己或自己的子孙）
+                                let p_start = page_start.min(n);
+                                let p_end = page_end.min(n);
+                                let len = p_end.saturating_sub(p_start);
+                                // 悬停在当前页某个子文件夹上 → 准备嵌套放入（不能放进自己或自己的子孙）
                                 let mut hover_into: Option<String> = None;
                                 if dragged_ok {
-                                    for (i, c) in ch.iter().enumerate() {
+                                    for li in 0..len {
+                                        let c = &ch[p_start + li];
                                         if c.id == d2.id || !c.is_folder() {
                                             continue;
                                         }
-                                        let col_f = (i % cols_f) as f32;
-                                        let row_f = (i / cols_f) as f32;
-                                        let cr = Rect::from_min_size(
-                                            pos2(grid_rect.left() + col_f * (MINI + MGAP), grid_rect.top() + row_f * (MINI + MGAP)),
-                                            vec2(MINI, MINI),
-                                        );
+                                        let cr = child_cell_rect(grid_rect, cols_f, li, len);
                                         if cr.contains(p) && !app.data.is_inside(&c.id, &d2.id) {
                                             hover_into = Some(c.id.clone());
                                             break;
@@ -405,13 +500,22 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
                                     }
                                 }
                                 d2.hover_folder = hover_into;
-                                if d2.hover_folder.is_none() && n > 0 {
-                                    let col_f = ((p.x - grid_rect.left()) / (MINI + MGAP)).floor().max(0.0) as usize;
-                                    let row_f = ((p.y - grid_rect.top()) / (MINI + MGAP)).floor().max(0.0) as usize;
-                                    let target = (col_f + row_f * cols_f).min(n - 1);
-                                    if let Some(cur) = ch.iter().position(|c| c.id == d2.id) {
-                                        if cur != target {
-                                            app.reorder_folder_child(&fid, cur, target);
+                                if d2.hover_folder.is_none() && n > 0 && grid_rect.contains(p) && len > 0 {
+                                    // 当前页内拖动排序：吸附到最近的槽位（列数与缩略图一致）
+                                    let mut best: Option<(usize, f32)> = None;
+                                    for li in 0..len {
+                                        let cr = child_cell_rect(grid_rect, cols_f, li, len);
+                                        let dd = (cr.center() - p).length_sq();
+                                        if best.map(|(_, bd)| dd < bd).unwrap_or(true) {
+                                            best = Some((li, dd));
+                                        }
+                                    }
+                                    if let Some((li, _)) = best {
+                                        let target = (p_start + li).min(n - 1);
+                                        if let Some(cur) = ch.iter().position(|c| c.id == d2.id) {
+                                            if cur != target && cur >= p_start && cur < p_end {
+                                                app.reorder_folder_child(&fid, cur, target);
+                                            }
                                         }
                                     }
                                 }
@@ -475,6 +579,8 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
             FolderAct::Close => {
                 // 「← 返回」：有上级则回到上一级文件夹，否则关闭浮层
                 app.drag = None;
+                app.folder_page = 0;
+                app.folder_swipe = None;
                 if let Some(prev) = app.folder_back.pop() {
                     app.open_folder = Some(prev);
                 } else {
@@ -504,6 +610,19 @@ fn draw_folder(app: &mut TileApp, ctx: &egui::Context, pal: &Palette, fid: Strin
     if !ctx_acts.is_empty() {
         app.apply_tile_actions(ctx, ctx_acts);
     }
+}
+
+/// 浮层网格中当前页第 idx 个子磁贴的矩形：列数与文件夹缩略图一致，每行在可用宽度内居中（同缩略图排版）
+fn child_cell_rect(grid_rect: Rect, cols: usize, idx: usize, count_on_page: usize) -> Rect {
+    let cols = cols.max(1);
+    let col = idx % cols;
+    let row = idx / cols;
+    let row_first = row * cols;
+    let n_row = count_on_page.saturating_sub(row_first).min(cols).max(1);
+    let row_w = n_row as f32 * MINI + (n_row as f32 - 1.0) * MGAP;
+    let x = grid_rect.center().x - row_w / 2.0 + col as f32 * (MINI + MGAP);
+    let y = grid_rect.top() + row as f32 * (MINI + MGAP);
+    Rect::from_min_size(pos2(x, y), vec2(MINI, MINI))
 }
 
 fn paint_mini(painter: &egui::Painter, _pal: &Palette, tile: &Tile, rect: Rect, tex: Option<TextureId>, bg: Color32, radius: u8) {
